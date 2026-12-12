@@ -1,0 +1,1826 @@
+# ============================================================
+# PSO VARIANTS + HYBRID + SOTA ALGORITHMS
+# ============================================================
+
+def run_vanilla_pso(pop_size=30, max_gen=40, seed=0,
+                    w=0.7, c1=1.5, c2=1.5,
+                    scenario_idx=0) -> dict:
+    cfg = PSOConfig(pop_size=pop_size)
+    pso = PSO(cfg, seed=seed, scenario_idx=scenario_idx)
+    history = [float(pso.gbest_fit)]
+
+    for gen in range(max_gen):
+        pso.step(w, c1, c2, n_reinit=0)
+        history.append(float(pso.gbest_fit))
+        print(f"  [vanilla sc={scenario_idx}] gen={gen+1:3d}  "
+              f"best={pso.gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": float(pso.gbest_fit),
+        "best_params":  np.array(pso.gbest_pos, dtype=np.float32),
+        "history":      history,
+        "intercepted":  pso.gbest_fit < 90.0,
+        "fast":         pso.gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "Vanilla PSO",
+    }
+
+
+def run_ldiw_pso(pop_size=30, max_gen=40, seed=0,
+                 w_max=0.9, w_min=0.4, c1=1.5, c2=1.5,
+                 scenario_idx=0) -> dict:
+    """
+    Linear Decreasing Inertia Weight PSO (LDIW-PSO)
+    Shi & Eberhart 1998
+    """
+    cfg = PSOConfig(pop_size=pop_size)
+    pso = PSO(cfg, seed=seed, scenario_idx=scenario_idx)
+    history = [float(pso.gbest_fit)]
+
+    for gen in range(max_gen):
+        w = w_max - (w_max - w_min) * gen / max(1, max_gen - 1)
+        pso.step(w, c1, c2, n_reinit=0)
+        history.append(float(pso.gbest_fit))
+        print(f"  [LDIW sc={scenario_idx}] gen={gen+1:3d}  "
+              f"w={w:.3f}  best={pso.gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": float(pso.gbest_fit),
+        "best_params":  np.array(pso.gbest_pos, dtype=np.float32),
+        "history":      history,
+        "intercepted":  pso.gbest_fit < 90.0,
+        "fast":         pso.gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "LDIW-PSO",
+    }
+
+
+def run_aiwpso(pop_size=30, max_gen=40, seed=0,
+               w_min=0.4, w_max=0.9, c1=1.5, c2=1.5,
+               scenario_idx=0) -> dict:
+    """
+    Adaptive Inertia Weight PSO (AIWPSO)
+    Nickabadi et al. 2011
+    """
+    cfg = PSOConfig(pop_size=pop_size)
+    rng = np.random.default_rng(seed)
+    pso = PSO(cfg, seed=seed, scenario_idx=scenario_idx)
+
+    window       = 5
+    success_hist = np.zeros((pop_size, window), dtype=np.float32)
+    history      = [float(pso.gbest_fit)]
+
+    for gen in range(max_gen):
+        success_rate = np.mean(success_hist, axis=1)
+        w_personal   = w_min + (w_max - w_min) * success_rate
+        w_gen        = float(np.mean(w_personal))
+
+        old_pbest = np.array(pso.pbest_fit, dtype=np.float32).copy()
+        pso.step(w_gen, c1, c2, n_reinit=0)
+        new_pbest = np.array(pso.pbest_fit, dtype=np.float32)
+
+        improved = (new_pbest < old_pbest).astype(np.float32)
+        success_hist[:, gen % window] = improved
+
+        history.append(float(pso.gbest_fit))
+        print(f"  [AIWPSO sc={scenario_idx}] gen={gen+1:3d}  "
+              f"w_mean={w_gen:.3f}  best={pso.gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": float(pso.gbest_fit),
+        "best_params":  np.array(pso.gbest_pos, dtype=np.float32),
+        "history":      history,
+        "intercepted":  pso.gbest_fit < 90.0,
+        "fast":         pso.gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "AIWPSO",
+    }
+
+
+def run_clpso(pop_size=30, max_gen=40, seed=0,
+              w=0.7, c=1.49445,
+              scenario_idx=0) -> dict:
+    """
+    Comprehensive Learning PSO (CLPSO)
+    Liang et al. 2006
+    """
+    cfg     = PSOConfig(pop_size=pop_size)
+    rng     = np.random.default_rng(seed)
+    low_np  = np.array(cfg.low,  dtype=np.float32)
+    high_np = np.array(cfg.high, dtype=np.float32)
+
+    pos  = rng.uniform(low_np, high_np,
+                       (pop_size, PARAM_DIM)).astype(np.float32)
+    vel  = rng.uniform(
+        -(high_np - low_np) * cfg.v_max_frac,
+         (high_np - low_np) * cfg.v_max_frac,
+        (pop_size, PARAM_DIM)
+    ).astype(np.float32)
+    v_max = (high_np - low_np) * cfg.v_max_frac
+
+    fitness   = np.array(_eval_population(
+        jnp.array(pos), scenario_idx), dtype=np.float32)
+    pbest_pos = pos.copy()
+    pbest_fit = fitness.copy()
+    gbest_idx = int(np.argmin(pbest_fit))
+    gbest_pos = pbest_pos[gbest_idx].copy()
+    gbest_fit = float(pbest_fit[gbest_idx])
+
+    Pc = (0.05 + 0.45 * (
+        np.exp(10 * np.arange(pop_size) / (pop_size - 1)) - 1
+    ) / (np.exp(10.0) - 1)).astype(np.float32)
+
+    m_threshold = 7
+    no_improve  = np.zeros(pop_size, dtype=np.int32)
+    exemplars   = np.zeros((pop_size, PARAM_DIM), dtype=np.int32)
+
+    def assign_exemplars(i):
+        for d in range(PARAM_DIM):
+            if rng.random() < Pc[i]:
+                candidates = [j for j in range(pop_size) if j != i]
+                a, b = rng.choice(candidates, 2, replace=False)
+                exemplars[i, d] = (a if pbest_fit[a] < pbest_fit[b]
+                                   else b)
+            else:
+                exemplars[i, d] = i
+
+    for i in range(pop_size):
+        assign_exemplars(i)
+
+    history = [gbest_fit]
+
+    for gen in range(max_gen):
+        for i in range(pop_size):
+            r = rng.random(PARAM_DIM).astype(np.float32)
+            exemplar_pbest = np.array([
+                pbest_pos[exemplars[i, d], d]
+                for d in range(PARAM_DIM)
+            ], dtype=np.float32)
+            vel[i] = np.clip(
+                w * vel[i] + c * r * (exemplar_pbest - pos[i]),
+                -v_max, v_max)
+            pos[i] = np.clip(pos[i] + vel[i], low_np, high_np)
+
+        new_fit = np.array(
+            _eval_population(jnp.array(pos), scenario_idx),
+            dtype=np.float32)
+
+        for i in range(pop_size):
+            if new_fit[i] < pbest_fit[i]:
+                pbest_fit[i] = new_fit[i]
+                pbest_pos[i] = pos[i].copy()
+                no_improve[i] = 0
+            else:
+                no_improve[i] += 1
+                if no_improve[i] >= m_threshold:
+                    assign_exemplars(i)
+                    no_improve[i] = 0
+
+        bi = int(np.argmin(pbest_fit))
+        if pbest_fit[bi] < gbest_fit:
+            gbest_fit = float(pbest_fit[bi])
+            gbest_pos = pbest_pos[bi].copy()
+
+        history.append(gbest_fit)
+        print(f"  [CLPSO sc={scenario_idx}] gen={gen+1:3d}  "
+              f"best={gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": gbest_fit,
+        "best_params":  gbest_pos,
+        "history":      history,
+        "intercepted":  gbest_fit < 90.0,
+        "fast":         gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "CLPSO",
+    }
+
+
+def run_apso(pop_size=30, max_gen=40, seed=0,
+             scenario_idx=0) -> dict:
+    """
+    Adaptive PSO (APSO)
+    Zhan et al. 2009 — IEEE Transactions on Systems Man Cybernetics
+    Real-time evolutionary state estimation:
+      State 1: Exploration
+      State 2: Exploitation
+      State 3: Convergence
+      State 4: Jumping-out
+    w and c1/c2 adapted based on identified state
+    """
+    cfg     = PSOConfig(pop_size=pop_size)
+    rng     = np.random.default_rng(seed)
+    low_np  = np.array(cfg.low,  dtype=np.float32)
+    high_np = np.array(cfg.high, dtype=np.float32)
+
+    pos  = rng.uniform(low_np, high_np,
+                       (pop_size, PARAM_DIM)).astype(np.float32)
+    vel  = rng.uniform(
+        -(high_np - low_np) * cfg.v_max_frac,
+         (high_np - low_np) * cfg.v_max_frac,
+        (pop_size, PARAM_DIM)
+    ).astype(np.float32)
+    v_max = (high_np - low_np) * cfg.v_max_frac
+
+    fitness   = np.array(_eval_population(
+        jnp.array(pos), scenario_idx), dtype=np.float32)
+    pbest_pos = pos.copy()
+    pbest_fit = fitness.copy()
+    gbest_idx = int(np.argmin(pbest_fit))
+    gbest_pos = pbest_pos[gbest_idx].copy()
+    gbest_fit = float(pbest_fit[gbest_idx])
+
+    # APSO initial parameters
+    w   = 0.9
+    c1  = 2.0
+    c2  = 2.0
+    history = [gbest_fit]
+
+    for gen in range(max_gen):
+        # ── evolutionary factor computation ───────────────────
+        # mean distance of each particle to all others
+        dists = np.sqrt(np.sum(
+            (pos[:, None, :] - pos[None, :, :]) ** 2,
+            axis=2))  # (pop, pop)
+        mean_dist = np.mean(dists, axis=1)  # (pop,)
+
+        # evolutionary factor f ∈ [0,1]
+        d_min = mean_dist.min()
+        d_max = mean_dist.max() + 1e-9
+        f = (mean_dist[gbest_idx] - d_min) / (d_max - d_min)
+
+        # ── state classification ──────────────────────────────
+        # S1 Exploration:  f ∈ [0.0, 0.4)  low clustering
+        # S2 Exploitation: f ∈ [0.4, 0.6)  moderate
+        # S3 Convergence:  f ∈ [0.6, 0.7)  high clustering
+        # S4 Jumping-out:  f ∈ [0.7, 1.0]  gbest far from centre
+        if   f < 0.4: state = 1   # exploration
+        elif f < 0.6: state = 2   # exploitation
+        elif f < 0.7: state = 3   # convergence
+        else:         state = 4   # jumping out
+
+        # ── parameter adaptation ──────────────────────────────
+        delta = 0.05 + rng.random() * 0.05   # ∈ [0.05, 0.10]
+
+        if state == 1:    # exploration → increase w
+            w   = min(w + delta, 0.9)
+            c1  = c1 + delta if c1 < 2.5 else c1
+            c2  = c2 - delta if c2 > 1.5 else c2
+        elif state == 2:  # exploitation → maintain
+            w   = max(w - delta * 0.5, 0.4)
+            c1  = c1 + delta * 0.5 if c1 < 2.5 else c1
+            c2  = c2 + delta * 0.5 if c2 < 2.5 else c2
+        elif state == 3:  # convergence → decrease w
+            w   = max(w - delta, 0.4)
+            c1  = c1 + delta if c1 < 2.5 else c1
+            c2  = c2 + delta if c2 < 2.5 else c2
+        else:             # jumping out → perturb gbest
+            w   = 0.9
+            c1  = 2.0
+            c2  = 2.0
+            # elitist learning strategy — perturb gbest
+            sigma = 1.0 - (1.0 - 0.1) * gen / max_gen
+            gbest_pos = np.clip(
+                gbest_pos + sigma * rng.standard_normal(PARAM_DIM),
+                low_np, high_np
+            ).astype(np.float32)
+
+        # ── standard PSO velocity update ──────────────────────
+        r1 = rng.random((pop_size, PARAM_DIM)).astype(np.float32)
+        r2 = rng.random((pop_size, PARAM_DIM)).astype(np.float32)
+
+        vel = np.clip(
+            w * vel
+            + c1 * r1 * (pbest_pos - pos)
+            + c2 * r2 * (gbest_pos[None, :] - pos),
+            -v_max, v_max
+        )
+        pos = np.clip(pos + vel, low_np, high_np).astype(np.float32)
+
+        # ── evaluate ──────────────────────────────────────────
+        new_fit = np.array(
+            _eval_population(jnp.array(pos), scenario_idx),
+            dtype=np.float32)
+
+        improved  = new_fit < pbest_fit
+        pbest_pos = np.where(improved[:, None], pos, pbest_pos)
+        pbest_fit = np.where(improved, new_fit, pbest_fit)
+
+        bi = int(np.argmin(pbest_fit))
+        if pbest_fit[bi] < gbest_fit:
+            gbest_fit = float(pbest_fit[bi])
+            gbest_pos = pbest_pos[bi].copy()
+
+        history.append(gbest_fit)
+        print(f"  [APSO sc={scenario_idx}] gen={gen+1:3d}  "
+              f"state={state}  w={w:.3f}  best={gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": gbest_fit,
+        "best_params":  gbest_pos,
+        "history":      history,
+        "intercepted":  gbest_fit < 90.0,
+        "fast":         gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "APSO",
+    }
+
+
+def run_glpso(pop_size=30, max_gen=40, seed=0,
+              w=0.7, c=1.49445,
+              scenario_idx=0) -> dict:
+    """
+    Genetic Learning PSO (GL-PSO)
+    Gong et al. 2016 — IEEE Transactions on Cybernetics
+    Uses genetic operators on pbest history to build
+    superior exemplars for particle learning.
+    Two-layer structure:
+      Layer 1: genetic operators generate exemplars
+      Layer 2: PSO updates using exemplars
+    """
+    cfg     = PSOConfig(pop_size=pop_size)
+    rng     = np.random.default_rng(seed)
+    low_np  = np.array(cfg.low,  dtype=np.float32)
+    high_np = np.array(cfg.high, dtype=np.float32)
+
+    pos  = rng.uniform(low_np, high_np,
+                       (pop_size, PARAM_DIM)).astype(np.float32)
+    vel  = rng.uniform(
+        -(high_np - low_np) * cfg.v_max_frac,
+         (high_np - low_np) * cfg.v_max_frac,
+        (pop_size, PARAM_DIM)
+    ).astype(np.float32)
+    v_max = (high_np - low_np) * cfg.v_max_frac
+
+    fitness   = np.array(_eval_population(
+        jnp.array(pos), scenario_idx), dtype=np.float32)
+    pbest_pos = pos.copy()
+    pbest_fit = fitness.copy()
+    gbest_idx = int(np.argmin(pbest_fit))
+    gbest_pos = pbest_pos[gbest_idx].copy()
+    gbest_fit = float(pbest_fit[gbest_idx])
+
+    # GL-PSO parameters
+    P_c  = 0.9    # crossover probability
+    P_m  = 0.01   # mutation probability
+    history = [gbest_fit]
+
+    for gen in range(max_gen):
+        # ── Layer 1: genetic exemplar generation ──────────────
+        exemplars = np.zeros_like(pbest_pos)
+
+        for i in range(pop_size):
+            for d in range(PARAM_DIM):
+                if rng.random() < P_c:
+                    # crossover: select partner via tournament
+                    candidates = [j for j in range(pop_size)
+                                  if j != i]
+                    a, b = rng.choice(candidates, 2,
+                                      replace=False)
+                    partner = (a if pbest_fit[a] < pbest_fit[b]
+                               else b)
+                    # uniform crossover between self and partner
+                    if rng.random() < 0.5:
+                        exemplars[i, d] = pbest_pos[i, d]
+                    else:
+                        exemplars[i, d] = pbest_pos[partner, d]
+                else:
+                    exemplars[i, d] = pbest_pos[i, d]
+
+                # mutation
+                if rng.random() < P_m:
+                    exemplars[i, d] = float(rng.uniform(
+                        low_np[d], high_np[d]))
+
+            exemplars[i] = np.clip(
+                exemplars[i], low_np, high_np)
+
+        # ── Layer 2: PSO update with exemplars ────────────────
+        r = rng.random((pop_size, PARAM_DIM)).astype(np.float32)
+        vel = np.clip(
+            w * vel + c * r * (exemplars - pos),
+            -v_max, v_max
+        )
+        pos = np.clip(
+            pos + vel, low_np, high_np).astype(np.float32)
+
+        # ── evaluate ──────────────────────────────────────────
+        new_fit = np.array(
+            _eval_population(jnp.array(pos), scenario_idx),
+            dtype=np.float32)
+
+        improved  = new_fit < pbest_fit
+        pbest_pos = np.where(improved[:, None], pos, pbest_pos)
+        pbest_fit = np.where(improved, new_fit, pbest_fit)
+
+        bi = int(np.argmin(pbest_fit))
+        if pbest_fit[bi] < gbest_fit:
+            gbest_fit = float(pbest_fit[bi])
+            gbest_pos = pbest_pos[bi].copy()
+
+        history.append(gbest_fit)
+        print(f"  [GL-PSO sc={scenario_idx}] gen={gen+1:3d}  "
+              f"best={gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": gbest_fit,
+        "best_params":  gbest_pos,
+        "history":      history,
+        "intercepted":  gbest_fit < 90.0,
+        "fast":         gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "GL-PSO",
+    }
+
+
+def run_cmaes(pop_size=30, max_gen=40, seed=0,
+              scenario_idx=0) -> dict:
+    """
+    CMA-ES — Covariance Matrix Adaptation Evolution Strategy
+    Hansen & Ostermeier 2001
+    Normalised to [0,1] search space for consistent sigma scaling.
+    Same compute budget as all other methods (pop_size x max_gen).
+    """
+    import cma
+
+    rng     = np.random.default_rng(seed)
+    low_np  = np.array(PARAM_LOW,  dtype=np.float32)
+    high_np = np.array(PARAM_HIGH, dtype=np.float32)
+
+    # initialise in [0.2, 0.8] to avoid boundary issues
+    x0_norm = rng.uniform(0.2, 0.8, PARAM_DIM)
+
+    def denorm(x):
+        return (low_np + np.clip(x, 0.0, 1.0)
+                * (high_np - low_np)).astype(np.float32)
+
+    opts = cma.CMAOptions()
+    opts['maxiter']  = max_gen
+    opts['popsize']  = pop_size   # ← fair: same as all others
+    opts['seed']     = int(seed)
+    opts['verbose']  = -9
+    opts['bounds']   = [
+        [0.0] * PARAM_DIM,
+        [1.0] * PARAM_DIM
+    ]
+
+    # sigma=0.5 appropriate for [0,1] normalised space
+    es       = cma.CMAEvolutionStrategy(x0_norm, 0.5, opts)
+    best_fit    = float(np.inf)
+    best_params = denorm(x0_norm)
+    history     = []
+
+    for gen in range(max_gen):   # force full run
+        solutions = es.ask()
+
+        pop_real  = jnp.array(
+            np.array([denorm(s) for s in solutions],
+                     dtype=np.float32))
+        fitnesses = np.array(
+            _eval_population(pop_real, scenario_idx),
+            dtype=np.float32)
+
+        # small noise to prevent identical fitness collapse
+        fitnesses += 1e-6 * np.random.randn(len(fitnesses))
+
+        es.tell(solutions, fitnesses.tolist())
+
+        current_best = float(np.min(fitnesses))
+        if current_best < best_fit:
+            best_fit    = current_best
+            best_params = denorm(
+                solutions[int(np.argmin(fitnesses))])
+
+        history.append(best_fit)
+        print(f"  [CMA-ES sc={scenario_idx}] "
+              f"gen={gen+1:3d}  best={best_fit:.2f}s")
+
+    # pad to max_gen + 1 to match other methods
+    while len(history) < max_gen + 1:
+        history.append(best_fit)
+
+    return {
+        "best_fitness": best_fit,
+        "best_params":  np.array(best_params, dtype=np.float32),
+        "history":      history,
+        "intercepted":  best_fit < 90.0,
+        "fast":         best_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "CMA-ES",
+    }
+
+
+def run_de(pop_size=30, max_gen=40, seed=0,
+           scenario_idx=0) -> dict:
+    """
+    Differential Evolution (DE/rand/1/bin)
+    Storn & Price 1997
+    F=0.8 scale factor, CR=0.9 crossover rate
+    """
+    rng     = np.random.default_rng(seed)
+    low_np  = np.array(PARAM_LOW,  dtype=np.float32)
+    high_np = np.array(PARAM_HIGH, dtype=np.float32)
+    F       = 0.8
+    CR      = 0.9
+
+    pop = rng.uniform(
+        low_np, high_np, (pop_size, PARAM_DIM)
+    ).astype(np.float32)
+
+    fitness     = np.array(
+        _eval_population(jnp.array(pop), scenario_idx),
+        dtype=np.float32)
+    best_idx    = int(np.argmin(fitness))
+    best_fit    = float(fitness[best_idx])
+    best_params = pop[best_idx].copy()
+    history     = [best_fit]
+
+    for gen in range(max_gen):
+        new_pop = pop.copy()
+
+        for i in range(pop_size):
+            candidates = [j for j in range(pop_size) if j != i]
+            a, b, c    = rng.choice(candidates, 3, replace=False)
+            mutant     = np.clip(
+                pop[a] + F * (pop[b] - pop[c]),
+                low_np, high_np)
+            cross_mask = rng.random(PARAM_DIM) < CR
+            cross_mask[rng.integers(PARAM_DIM)] = True
+            new_pop[i] = np.where(
+                cross_mask, mutant, pop[i]
+            ).astype(np.float32)
+
+        new_fitness = np.array(
+            _eval_population(jnp.array(new_pop), scenario_idx),
+            dtype=np.float32)
+
+        improved = new_fitness < fitness
+        pop      = np.where(improved[:, None], new_pop, pop)
+        fitness  = np.where(improved, new_fitness, fitness)
+
+        best_idx = int(np.argmin(fitness))
+        if fitness[best_idx] < best_fit:
+            best_fit    = float(fitness[best_idx])
+            best_params = pop[best_idx].copy()
+
+        history.append(best_fit)
+        print(f"  [DE sc={scenario_idx}] "
+              f"gen={gen+1:3d}  best={best_fit:.2f}s")
+
+    return {
+        "best_fitness": best_fit,
+        "best_params":  np.array(best_params, dtype=np.float32),
+        "history":      history,
+        "intercepted":  best_fit < 90.0,
+        "fast":         best_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "DE",
+    }
+
+
+def run_pso_fixed_params(pop_size=30, max_gen=40, seed=0,
+                         scenario_idx=0,
+                         w=0.88, c1=0.000, c2=0.77) -> dict:
+    """
+    PSO with PPO-PSO's discovered static parameters.
+    Uses mean w/c1/c2 from 200k run histogram.
+    w=0.761, c1=0.002, c2=1.386
+    Tests whether PPO adds value beyond parameter discovery.
+    """
+    cfg = PSOConfig(pop_size=pop_size)
+    pso = PSO(cfg, seed=seed, scenario_idx=scenario_idx)
+    history = [float(pso.gbest_fit)]
+
+    for gen in range(max_gen):
+        pso.step(w, c1, c2, n_reinit=0)
+        history.append(float(pso.gbest_fit))
+        print(f"  [PSO-fixed sc={scenario_idx}] gen={gen+1:3d}  "
+              f"best={pso.gbest_fit:.2f}s")
+
+    return {
+        "best_fitness": float(pso.gbest_fit),
+        "best_params":  np.array(pso.gbest_pos, dtype=np.float32),
+        "history":      history,
+        "intercepted":  pso.gbest_fit < 90.0,
+        "fast":         pso.gbest_fit < 45.0,
+        "scenario_idx": scenario_idx,
+        "n_evals":      pop_size * max_gen,
+        "method":       "PSO-FixedPPO",
+    }
+
+
+def run_ppo_pso(model, env, n_episodes=15,
+                scenario_idx=None) -> dict:
+    all_fitness   = []
+    all_intercept = []
+    all_fast      = []
+    all_history   = []
+    all_n_evals   = []
+    best_fitness  = float(np.inf)
+    best_params   = np.zeros(PARAM_DIM, dtype=np.float32)
+
+    for ep in range(n_episodes):
+        obs, _ = env.reset()
+
+        if scenario_idx is not None:
+            env.current_scenario_idx = scenario_idx
+            env.ds  = np.array(_DS_ALL[scenario_idx],
+                                dtype=np.float32)
+            env.ts  = np.array(_TS_ALL[scenario_idx],
+                                dtype=np.float32)
+            env.pso = PSO(env.pso_cfg, seed=env.seed_val,
+                          scenario_idx=scenario_idx)
+            env.generation = 0
+            env.no_improve = 0
+            env.init_best  = env.pso.gbest_fit
+            env.prev_best  = env.pso.gbest_fit
+            obs = env._get_obs()
+
+        done       = False
+        info       = {}
+        ep_history = [float(env.pso.gbest_fit)]
+        n_evals    = env.pso_cfg.pop_size
+
+        while not done:
+            action, _ = model.predict(obs, deterministic=True)
+            obs, reward, terminated, truncated, info = \
+                env.step(action)
+            done = terminated or truncated
+            ep_history.append(float(info.get("best", 90.0)))
+            n_evals += env.pso_cfg.pop_size
+
+        fit = float(info.get("best", 90.0))
+        all_fitness.append(fit)
+        all_intercept.append(bool(info.get("intercepted", False)))
+        all_fast.append(bool(info.get("fast", False)))
+        all_history.append(ep_history)
+        all_n_evals.append(n_evals)
+
+        if fit < best_fitness:
+            best_fitness = fit
+            best_params  = np.array(
+                info.get("best_params",
+                         np.zeros(PARAM_DIM)),
+                dtype=np.float32).copy()
+
+        print(f"  [PPO-PSO sc={scenario_idx}] ep={ep+1:3d}  "
+              f"best={fit:.2f}s  "
+              f"caught={info.get('intercepted')}  "
+              f"fast={info.get('fast')}  "
+              f"gens={len(ep_history)-1}")
+
+    return {
+        "best_fitness":   best_fitness,
+        "best_params":    best_params,
+        "all_fitness":    all_fitness,
+        "median_fitness": float(np.median(all_fitness)),
+        "intercept_rate": sum(all_intercept) / max(1, n_episodes),
+        "fast_rate":      sum(all_fast) / max(1, n_episodes),
+        "history":        all_history,
+        "intercepted":    best_fitness < 90.0,
+        "fast":           best_fitness < 45.0,
+        "mean_n_evals":   float(np.mean(all_n_evals)),
+        "all_n_evals":    all_n_evals,
+        "method":         "PPO-PSO",
+    }
+
+def plot_fair_comparison(results_by_method: dict,
+                         n_runs: int,
+                         out_dir: str,
+                         METHOD_COLORS: dict):
+
+    from scipy import stats as scipy_stats
+
+    methods = list(results_by_method.keys())
+    n_scenarios = len(EVAL_SCENARIOS)
+    sc_labels = [f"Sc{i}" for i in range(n_scenarios)]
+    n_methods = len(methods)
+
+    os.makedirs(out_dir, exist_ok=True)
+
+    # ============================================================
+    # HELPERS
+    # ============================================================
+
+    def agg_fits(method):
+        return np.array([
+            r["best_fitness"]
+            for sc in results_by_method[method].values()
+            for r in sc
+        ], dtype=np.float32)
+
+    def agg_key(method, key):
+        return np.array([
+            float(r[key])
+            for sc in results_by_method[method].values()
+            for r in sc
+        ], dtype=np.float32)
+
+    def pad_histories(method, max_len):
+        all_h = [
+            r["history"]
+            for sc in results_by_method[method].values()
+            for r in sc
+        ]
+
+        return np.array([
+            list(h) + [h[-1]] * (max_len - len(h))
+            for h in all_h
+        ], dtype=np.float32)
+
+    # ============================================================
+    # AGGREGATE
+    # ============================================================
+
+    max_len = max(
+        len(r["history"])
+        for method in methods
+        for sc in results_by_method[method].values()
+        for r in sc
+    )
+
+    gens = np.arange(max_len)
+
+    fits = {
+        m: agg_fits(m)
+        for m in methods
+    }
+
+    caught = {
+        m: agg_key(m, "intercepted")
+        for m in methods
+    }
+
+    fast = {
+        m: agg_key(m, "fast")
+        for m in methods
+    }
+
+    curves = {
+        m: pad_histories(m, max_len)
+        for m in methods
+    }
+
+    means = {
+        m: np.mean(curves[m], axis=0)
+        for m in methods
+    }
+
+    baselines = [
+        m for m in methods
+        if m != "PPO-PSO"
+    ]
+
+    # ============================================================
+    # 1. CONVERGENCE CURVES
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+
+    for m in methods:
+
+        p25 = np.percentile(curves[m], 25, axis=0)
+        p75 = np.percentile(curves[m], 75, axis=0)
+
+        ax.fill_between(
+            gens,
+            p25,
+            p75,
+            color=METHOD_COLORS[m],
+            alpha=0.06
+        )
+
+        lw = 2.8 if m == "PPO-PSO" else 1.5
+        ls = "-" if m == "PPO-PSO" else "--"
+
+        ax.plot(
+            gens,
+            means[m],
+            color=METHOD_COLORS[m],
+            lw=lw,
+            ls=ls,
+            label=m
+        )
+
+    ax.axhline(
+        90,
+        color="red",
+        linestyle=":",
+        alpha=0.5,
+        label="Timeout (90 s)"
+    )
+
+    ax.axhline(
+        45,
+        color="green",
+        linestyle=":",
+        alpha=0.5,
+        label="Fast threshold (45 s)"
+    )
+
+    ax.set_xlabel("Generation")
+    ax.set_ylabel("Best Interception Time (s)")
+    # ax.set_title("Convergence Curves — IQR Shaded")################################
+    ax.legend(fontsize=10, ncol=2)
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_01_convergence.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 2. MEDIAN FITNESS PER SCENARIO
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    x = np.arange(n_scenarios)
+    width = 0.08
+
+    for mi, m in enumerate(methods):
+
+        med_sc = np.array([
+            np.median([
+                r["best_fitness"]
+                for r in results_by_method[m][sc]
+            ])
+            for sc in range(n_scenarios)
+        ])
+
+        offset = (
+            mi - n_methods / 2 + 0.5
+        ) * width
+
+        ax.bar(
+            x + offset,
+            med_sc,
+            width,
+            color=METHOD_COLORS[m],
+            alpha=0.8,
+            label=m
+        )
+
+    ax.axhline(
+        45,
+        color="green",
+        linestyle="--",
+        alpha=0.5
+    )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(sc_labels)
+
+    ax.set_xlabel("Scenario")
+    ax.set_ylabel("Median Best Interception Time (s)")
+    # ax.set_title("Per-Scenario Median Performance — Lower is Better")######################
+    ax.legend(fontsize=10, ncol=2)
+    ax.grid(True, alpha=0.3, axis="y")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_02_scenario_median.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 3. FITNESS DISTRIBUTION
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(12, 7))
+
+    positions = np.arange(
+        1,
+        n_methods + 1
+    )
+
+    for mi, m in enumerate(methods):
+
+        parts = ax.violinplot(
+            [fits[m]],
+            positions=[positions[mi]],
+            showmedians=True,
+            showextrema=True
+        )
+
+        for pc in parts["bodies"]:
+            pc.set_facecolor(
+                METHOD_COLORS[m]
+            )
+            pc.set_alpha(0.6)
+
+        ax.scatter(
+            [positions[mi]] * len(fits[m]),
+            fits[m],
+            color=METHOD_COLORS[m],
+            alpha=0.3,
+            s=12
+        )
+
+    ax.set_xticks(positions)
+
+    ax.set_xticklabels(
+        [m.replace(" ", "\n") for m in methods],
+        fontsize=8
+    )
+
+    ax.axhline(
+        90,
+        color="red",
+        linestyle="--",
+        alpha=0.5
+    )
+
+    ax.axhline(
+        45,
+        color="green",
+        linestyle="--",
+        alpha=0.5
+    )
+
+    ax.set_ylabel("Best Interception Time (s)")
+    # ax.set_title("Fitness Distribution — All Scenarios Pooled")#############################
+    ax.grid(True, alpha=0.3, axis="y")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_03_fitness_distribution.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 4. FAST RATE PER SCENARIO
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+
+    for m in methods:
+
+        fast_sc = np.array([
+            np.mean([
+                r["fast"]
+                for r in results_by_method[m][sc]
+            ]) * 100
+            for sc in range(n_scenarios)
+        ])
+
+        lw = (
+            2.8
+            if m == "PPO-PSO"
+            else 1.3
+        )
+
+        ax.plot(
+            np.arange(n_scenarios),
+            fast_sc,
+            "o-",
+            color=METHOD_COLORS[m],
+            lw=lw,
+            label=m
+        )
+
+    ax.set_xticks(
+        np.arange(n_scenarios)
+    )
+
+    ax.set_xticklabels(
+        sc_labels
+    )
+
+    ax.set_ylim(-5, 105)
+
+    ax.set_xlabel("Scenario")
+    ax.set_ylabel("Fast Interception Rate (%)")
+
+    # ax.set_title(
+    #     "Fast Interception Rate per Scenario "###############################
+    #     "(Best Time < 45 s)"
+    # )
+
+    ax.legend(fontsize=8, ncol=2)
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_04_fast_rate.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 5. PPO-PSO ADVANTAGE OVER BASELINES
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+
+    ppo_mean = float(
+        np.mean(
+            fits["PPO-PSO"]
+        )
+    )
+
+    deltas = np.array([
+        float(np.mean(fits[b])) - ppo_mean
+        for b in baselines
+    ])
+
+    x = np.arange(
+        len(baselines)
+    )
+
+    bar_colors = [
+        "#43A047" if d > 0
+        else "#E53935"
+        for d in deltas
+    ]
+
+    bars = ax.bar(
+        x,
+        deltas,
+        color=bar_colors,
+        alpha=0.8
+    )
+
+    ax.axhline(
+        0,
+        color="black",
+        lw=1
+    )
+
+    ax.set_xticks(x)
+
+    ax.set_xticklabels(
+        [b.replace(" ", "\n") for b in baselines],
+        fontsize=8
+    )
+
+    ax.set_ylabel(
+        "Mean Interception-Time Advantage (s)\n"
+        "Positive = PPO-PSO Better"
+    )
+
+    # ax.set_title(
+    #     "PPO-PSO Advantage over Each Baseline"###################################
+    # )
+
+    for bar, d in zip(
+        bars,
+        deltas
+    ):
+
+        if d >= 0:
+            y = d + 0.2
+            va = "bottom"
+        else:
+            y = d - 0.2
+            va = "top"
+
+        ax.text(
+            bar.get_x()
+            + bar.get_width() / 2,
+            y,
+            f"{d:+.2f}s",
+            ha="center",
+            va=va,
+            fontsize=9
+        )
+
+    ax.grid(True, alpha=0.3, axis="y")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_05_ppo_advantage.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 6. PPO-PSO VS VANILLA PSO — HEAD TO HEAD
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+
+    v_per_run = np.array([
+        results_by_method[
+            "Vanilla PSO"
+        ][sc][run]["best_fitness"]
+
+        for sc in range(n_scenarios)
+        for run in range(n_runs)
+    ])
+
+    p_per_run = np.array([
+        results_by_method[
+            "PPO-PSO"
+        ][sc][run]["best_fitness"]
+
+        for sc in range(n_scenarios)
+        for run in range(n_runs)
+    ])
+
+    scenario_ids = np.array([
+        sc
+        for sc in range(n_scenarios)
+        for _ in range(n_runs)
+    ])
+
+    sc_colors = plt.cm.tab10(
+        scenario_ids
+        / max(1, n_scenarios - 1)
+    )
+
+    ax.scatter(
+        v_per_run,
+        p_per_run,
+        c=sc_colors,
+        alpha=0.65,
+        s=35
+    )
+
+    lim_low = min(
+        v_per_run.min(),
+        p_per_run.min()
+    ) - 2
+
+    lim_high = max(
+        v_per_run.max(),
+        p_per_run.max()
+    ) + 2
+
+    ax.plot(
+        [lim_low, lim_high],
+        [lim_low, lim_high],
+        "k--",
+        alpha=0.5
+    )
+
+    ax.set_xlim(
+        lim_low,
+        lim_high
+    )
+
+    ax.set_ylim(
+        lim_low,
+        lim_high
+    )
+
+    ax.set_xlabel(
+        "Vanilla PSO Interception Time (s)"
+    )
+
+    ax.set_ylabel(
+        "PPO-PSO Interception Time (s)"
+    )
+
+    # ax.set_title(
+    #     "Head-to-Head: PPO-PSO vs Vanilla PSO\n"########################################
+    #     "Below Diagonal = PPO-PSO Better"
+    # )
+
+    ppo_wins = int(
+        np.sum(
+            p_per_run < v_per_run
+        )
+    )
+
+    win_pct = (
+        100.0
+        * ppo_wins
+        / len(p_per_run)
+    )
+
+    ax.text(
+        0.03,
+        0.97,
+        f"PPO-PSO wins: "
+        f"{ppo_wins}/{len(p_per_run)} "
+        f"({win_pct:.0f}%)",
+        transform=ax.transAxes,
+        va="top",
+        fontsize=10,
+        bbox=dict(
+            boxstyle="round",
+            facecolor="white",
+            alpha=0.8
+        )
+    )
+
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_06_head_to_head.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 7. ADVANTAGE PER GENERATION
+    # ============================================================
+
+    fig, ax = plt.subplots(figsize=(11, 7))
+
+    for m in baselines:
+
+        delta = (
+            means[m]
+            - means["PPO-PSO"]
+        )
+
+        ax.plot(
+            gens,
+            delta,
+            color=METHOD_COLORS[m],
+            lw=1.6,
+            label=f"vs {m}"
+        )
+
+    ax.axhline(
+        0,
+        color="black",
+        lw=1
+    )
+
+    ax.set_xlabel("Generation")
+
+    ax.set_ylabel(
+        "Δ Interception Time (s)\n"
+        "Positive = PPO-PSO Better"
+    )
+
+    # ax.set_title(
+    #     "PPO-PSO Advantage per Generation"########################################
+    # )
+
+    ax.legend(fontsize=8, ncol=2)
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_07_advantage_per_generation.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 8. STATISTICAL SUMMARY TABLE
+    # ============================================================
+
+    ppo_fits_arr = fits[
+        "PPO-PSO"
+    ]
+
+    headers = [
+        "Method",
+        "Mean (s)",
+        "Median (s)",
+        "Fast%",
+        "Caught%",
+        "p-val",
+        "PPO wins%"
+    ]
+
+    rows = []
+
+    for m in methods:
+
+        m_fits = fits[m]
+
+        if m == "PPO-PSO":
+
+            p_val = "—"
+            win_pct = "—"
+
+        else:
+
+            min_len = min(
+                len(m_fits),
+                len(ppo_fits_arr)
+            )
+
+            _, pv = scipy_stats.ttest_rel(
+                m_fits[:min_len],
+                ppo_fits_arr[:min_len]
+            )
+
+            p_val = f"{pv:.4f}"
+
+            win_value = (
+                100.0
+                * np.mean(
+                    ppo_fits_arr[:min_len]
+                    < m_fits[:min_len]
+                )
+            )
+
+            win_pct = f"{win_value:.0f}%"
+
+        rows.append([
+            m,
+            f"{np.mean(m_fits):.2f}",
+            f"{np.median(m_fits):.2f}",
+            f"{np.mean(fast[m]) * 100:.1f}%",
+            f"{np.mean(caught[m]) * 100:.1f}%",
+            p_val,
+            win_pct
+        ])
+
+    fig, ax = plt.subplots(
+        figsize=(12, 6)
+    )
+
+    ax.axis("off")
+
+    tbl = ax.table(
+        cellText=rows,
+        colLabels=headers,
+        loc="center",
+        cellLoc="center"
+    )
+
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(9)
+    tbl.scale(1.0, 1.7)
+
+    for j in range(
+        len(headers)
+    ):
+
+        tbl[
+            0,
+            j
+        ].set_facecolor(
+            "#1565C0"
+        )
+
+        tbl[
+            0,
+            j
+        ].set_text_props(
+            color="white",
+            fontweight="bold"
+        )
+
+    ppo_row = (
+        methods.index(
+            "PPO-PSO"
+        ) + 1
+    )
+
+    for j in range(
+        len(headers)
+    ):
+
+        tbl[
+            ppo_row,
+            j
+        ].set_facecolor(
+            "#FCE4EC"
+        )
+
+        tbl[
+            ppo_row,
+            j
+        ].set_text_props(
+            fontweight="bold"
+        )
+
+    # ax.set_title(
+    #     "Statistical Summary — All Methods",########################################
+    #     fontsize=13,
+    #     pad=15
+    # )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_08_statistical_summary.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # 9. HEATMAP
+    # ============================================================
+
+    heat_data = np.array([
+        [
+            np.median([
+                r["best_fitness"]
+                for r in results_by_method[m][sc]
+            ])
+            for m in methods
+        ]
+
+        for sc in range(n_scenarios)
+
+    ], dtype=np.float32)
+
+    fig, ax = plt.subplots(
+        figsize=(12, 6)
+    )
+
+    im = ax.imshow(
+        heat_data,
+        aspect="auto",
+        cmap="RdYlGn_r",
+        vmin=20,
+        vmax=90
+    )
+
+    ax.set_xticks(
+        range(n_methods)
+    )
+
+    ax.set_xticklabels(
+        [
+            m.replace(" ", "\n")
+            for m in methods
+        ],
+        fontsize=8
+    )
+
+    ax.set_yticks(
+        range(n_scenarios)
+    )
+
+    ax.set_yticklabels(
+        sc_labels
+    )
+
+    ax.set_xlabel(
+        "Optimization Method"
+    )
+
+    ax.set_ylabel(
+        "Scenario"
+    )
+
+    # ax.set_title(
+    #     "Median Interception Time — Method × Scenario"#################################
+    # )
+
+    plt.colorbar(
+        im,
+        ax=ax,
+        label="Median Interception Time (s)"
+    )
+
+    for sc in range(
+        n_scenarios
+    ):
+
+        for mi in range(
+            n_methods
+        ):
+
+            val = heat_data[
+                sc,
+                mi
+            ]
+
+            ax.text(
+                mi,
+                sc,
+                f"{val:.1f}",
+                ha="center",
+                va="center",
+                fontsize=8,
+                fontweight="bold",
+                color=(
+                    "white"
+                    if val > 60
+                    else "black"
+                )
+            )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            out_dir,
+            "comparison_09_heatmap.png"
+        ),
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.show()
+    plt.close(fig)
+
+    # ============================================================
+    # CONSOLE SUMMARY
+    # ============================================================
+
+    print(
+        "\n─── Fair Comparison Summary "
+        "────────────────────────────────"
+    )
+
+    print(
+        f"{'Method':<16} "
+        f"{'Mean':>8} "
+        f"{'Median':>8} "
+        f"{'Fast%':>8} "
+        f"{'Caught%':>9} "
+        f"{'p-val':>10} "
+        f"{'PPO wins%':>10}"
+    )
+
+    print("-" * 75)
+
+    for row in rows:
+
+        print(
+            f"{row[0]:<16} "
+            f"{row[1]:>8} "
+            f"{row[2]:>8} "
+            f"{row[3]:>8} "
+            f"{row[4]:>9} "
+            f"{row[5]:>10} "
+            f"{row[6]:>10}"
+        )
+
+    print("-" * 75)
+
+    print(
+        f"\n✓ All 9 comparison outputs saved separately to:"
+        f"\n  {out_dir}"
+    )
+
+
+
+
+def run_fair_comparison(model, env,
+                        n_runs=15,
+                        pop_size=30,
+                        max_gen=40,
+                        out_dir="/kaggle/working"):
+
+    print("\n─── Fair Comparison: 10 Methods ────────────────────────────")
+    print(
+        f"  Scenarios={len(EVAL_SCENARIOS)}  "
+        f"Runs/scenario={n_runs}  "
+        f"Pop={pop_size}  MaxGen={max_gen}"
+    )
+
+    methods = [
+        "Vanilla PSO",
+        "LDIW-PSO",
+        "AIWPSO",
+        "CLPSO",
+        "APSO",
+        "GL-PSO",
+        "CMA-ES",
+        "DE",
+        "PSO-FixedPPO",
+        "PPO-PSO",
+    ]
+
+    METHOD_COLORS = {
+        "Vanilla PSO":  "#FF9800",
+        "LDIW-PSO":     "#F44336",
+        "AIWPSO":       "#9C27B0",
+        "CLPSO":        "#2196F3",
+        "APSO":         "#00BCD4",
+        "GL-PSO":       "#795548",
+        "CMA-ES":       "#607D8B",
+        "DE":           "#FF5722",
+        "PSO-FixedPPO": "#4CAF50",
+        "PPO-PSO":      "#E91E63",
+    }
+
+    results_by_method = {
+        m: {
+            i: []
+            for i in range(len(EVAL_SCENARIOS))
+        }
+        for m in methods
+    }
+
+    run_fns = {
+
+        "Vanilla PSO":
+            lambda sc, run: run_vanilla_pso(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "LDIW-PSO":
+            lambda sc, run: run_ldiw_pso(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "AIWPSO":
+            lambda sc, run: run_aiwpso(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "CLPSO":
+            lambda sc, run: run_clpso(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "APSO":
+            lambda sc, run: run_apso(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "GL-PSO":
+            lambda sc, run: run_glpso(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "CMA-ES":
+            lambda sc, run: run_cmaes(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "DE":
+            lambda sc, run: run_de(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+
+        "PSO-FixedPPO":
+            lambda sc, run: run_pso_fixed_params(
+                pop_size=pop_size,
+                max_gen=max_gen,
+                seed=run,
+                scenario_idx=sc
+            ),
+    }
+
+    # ============================================================
+    # RUN ALL SCENARIOS
+    # ============================================================
+
+    for sc_idx in range(len(EVAL_SCENARIOS)):
+
+        print(
+            f"\n  ── Scenario {sc_idx} "
+            f"─────────────────────────────────"
+        )
+
+        # --------------------------------------------------------
+        # 9 NON-PPO METHODS
+        # --------------------------------------------------------
+
+        for m in methods[:-1]:
+
+            print(f"\n  {m}:")
+
+            for run in range(n_runs):
+
+                r = run_fns[m](
+                    sc_idx,
+                    run
+                )
+
+                results_by_method[
+                    m
+                ][
+                    sc_idx
+                ].append(r)
+
+        # --------------------------------------------------------
+        # PPO-PSO
+        # --------------------------------------------------------
+
+        print("\n  PPO-PSO:")
+
+        ppo_r = run_ppo_pso(
+            model=model,
+            env=env,
+            n_episodes=n_runs,
+            scenario_idx=sc_idx
+        )
+
+        for run in range(n_runs):
+
+            results_by_method[
+                "PPO-PSO"
+            ][
+                sc_idx
+            ].append({
+
+                "best_fitness":
+                    ppo_r["all_fitness"][run],
+
+                "history":
+                    ppo_r["history"][run],
+
+                "intercepted":
+                    ppo_r["all_fitness"][run] < 90.0,
+
+                "fast":
+                    ppo_r["all_fitness"][run] < 45.0,
+
+                "n_evals":
+                    ppo_r["all_n_evals"][run],
+
+                "method":
+                    "PPO-PSO",
+            })
+
+    # ============================================================
+    # CREATE ALL SEPARATE FIGURES
+    # ============================================================
+
+    plot_fair_comparison(
+        results_by_method=results_by_method,
+        n_runs=n_runs,
+        out_dir=out_dir,
+        METHOD_COLORS=METHOD_COLORS
+    )
+
+    return results_by_method
