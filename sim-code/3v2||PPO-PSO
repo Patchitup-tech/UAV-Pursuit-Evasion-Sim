@@ -1,0 +1,2991 @@
+import os, random
+import numpy as np
+import gymnasium as gym
+from gymnasium import spaces
+import jax
+import jax.numpy as jnp
+from stable_baselines3 import SAC, TD3, PPO
+from stable_baselines3.common.env_checker import check_env
+from stable_baselines3.common.noise import NormalActionNoise
+import matplotlib.pyplot as plt
+# add to the top imports
+import os, random
+from dataclasses import dataclass, field
+from typing import Tuple
+import numpy as np
+
+SEED = 42
+random.seed(SEED); np.random.seed(SEED)
+
+# ============================================================
+# CONSTANTS
+# ============================================================
+RHO           = jnp.float32(1.225)
+CD0           = jnp.float32(0.45)
+FRONTAL_AREA  = jnp.float32(0.09)
+DRONE_MASS    = jnp.float32(3.0)
+TARGET_MASS   = jnp.float32(3.0)
+MAX_THRUST    = jnp.float32(45.0)
+MAX_THRUST_TARGET = jnp.float32(55.0)
+MAX_SPEED     = jnp.float32(35.0)
+MIN_SPEED     = jnp.float32(10.0)
+MAX_TURN_RATE = jnp.float32(8.0)
+G             = jnp.float32(9.81)
+
+N_DRONES  = 3
+N_TARGETS = 2
+
+MAX_SPEED_TARGET  = jnp.float32(40.0)
+MAX_TURN_TARGET   = jnp.float32(10.0)
+FLARE_COUNT_MAX   = 5
+FLARE_DRIFT_SPEED = jnp.float32(12.0)
+
+# ── Fixed target behaviour constants (NOT optimised) ──────
+TARGET_THREAT_RADIUS    = jnp.float32(100.0)   # ← was 80.0
+TARGET_THREAT_BLEND     = jnp.float32(1.5)
+TARGET_BURST_THRESHOLD  = jnp.float32(20.0)
+TARGET_BURST_MAGNITUDE  = jnp.float32(15.0)
+TARGET_INERTIA_CRUISE   = jnp.float32(0.97)
+TARGET_INERTIA_EVADE    = jnp.float32(0.75)
+TARGET_CRUISE_THROTTLE  = jnp.float32(0.80)
+TARGET_COORD_SEPARATION = jnp.float32(0.5)
+TARGET_CRUISE_INTERVAL_LO = jnp.float32(8.0)
+TARGET_CRUISE_INTERVAL_HI = jnp.float32(15.0)
+TARGET_EVADE_INTERVAL_LO  = jnp.float32(0.5)
+TARGET_EVADE_INTERVAL_HI  = jnp.float32(1.5)
+
+def angle_diff(a, b):
+    d = a - b
+    return (d + jnp.pi) % (2 * jnp.pi) - jnp.pi
+
+def unit(v, eps=jnp.float32(1e-9)):
+    return v / (jnp.linalg.norm(v) + eps)
+
+from typing import NamedTuple
+
+class SimState(NamedTuple):
+    k: jnp.ndarray
+
+    dx:           jnp.ndarray
+    dy:           jnp.ndarray
+    dvx:          jnp.ndarray
+    dvy:          jnp.ndarray
+    drone_speed:  jnp.ndarray
+    drone_angle:  jnp.ndarray
+    accel_used:   jnp.ndarray
+
+    tx:           jnp.ndarray
+    ty:           jnp.ndarray
+    tvx:          jnp.ndarray
+    tvy:          jnp.ndarray
+    target_speed: jnp.ndarray
+    target_angle: jnp.ndarray
+    burst_cd:     jnp.ndarray
+    evasion_heading:     jnp.ndarray
+    evasion_timer:       jnp.ndarray
+    evasion_interval:    jnp.ndarray
+    evasion_turn_dir:    jnp.ndarray
+    evasion_turn_timer:  jnp.ndarray
+    evasion_turn_period: jnp.ndarray
+    target_alive: jnp.ndarray
+
+    assignment:   jnp.ndarray
+    los_prev:     jnp.ndarray
+    dist_prev:    jnp.ndarray
+
+    flare_remaining:   jnp.ndarray
+    flare_active:      jnp.ndarray
+    flare_timer:       jnp.ndarray
+    flare_x:           jnp.ndarray
+    flare_y:           jnp.ndarray
+    flare_heading:     jnp.ndarray
+    flare_cd:          jnp.ndarray
+    last_flare_threat: jnp.ndarray   # ← NEW (2,) float32
+
+    drone_fooled:      jnp.ndarray
+    drone_flare_timer: jnp.ndarray
+
+    rand_idx:     jnp.ndarray
+
+    intercept_time:  jnp.ndarray
+    all_intercepted: jnp.ndarray
+    is_support:      jnp.ndarray
+
+
+def _make_simulate(T_val=90.0, dt_val=0.2, ir_val=1.0):
+    n_steps_val = int(T_val / dt_val)
+    _dt  = jnp.float32(dt_val)
+    _T   = jnp.float32(T_val)
+    _IR  = jnp.float32(ir_val)
+
+    _RHO          = jnp.float32(RHO)
+    _CD0          = jnp.float32(CD0)
+    _FA           = jnp.float32(FRONTAL_AREA)
+    _DM           = jnp.float32(DRONE_MASS)
+    _TM           = jnp.float32(TARGET_MASS)
+    _MT           = jnp.float32(MAX_THRUST)
+    _MT_TGT       = jnp.float32(MAX_THRUST_TARGET)
+    _MS           = jnp.float32(MAX_SPEED)
+    _MNS          = jnp.float32(MIN_SPEED)
+    _MXTRN        = jnp.float32(MAX_TURN_RATE)
+    _MS_TGT       = jnp.float32(MAX_SPEED_TARGET)
+    _MXTRN_TGT    = jnp.float32(MAX_TURN_TARGET)
+    _FD           = jnp.float32(FLARE_DRIFT_SPEED)
+
+    _T_THREAT_R   = jnp.float32(TARGET_THREAT_RADIUS)
+    _T_BLEND      = jnp.float32(TARGET_THREAT_BLEND)
+    _T_BURST_THR  = jnp.float32(TARGET_BURST_THRESHOLD)
+    _T_BURST_MAG  = jnp.float32(TARGET_BURST_MAGNITUDE)
+    _T_IN_CRUISE  = jnp.float32(TARGET_INERTIA_CRUISE)
+    _T_IN_EVADE   = jnp.float32(TARGET_INERTIA_EVADE)
+    _T_CRUIS_THR  = jnp.float32(TARGET_CRUISE_THROTTLE)
+    _T_COORD_SEP  = jnp.float32(TARGET_COORD_SEPARATION)
+    _T_CI_LO      = jnp.float32(TARGET_CRUISE_INTERVAL_LO)
+    _T_CI_HI      = jnp.float32(TARGET_CRUISE_INTERVAL_HI)
+    _T_EI_LO      = jnp.float32(TARGET_EVADE_INTERVAL_LO)
+    _T_EI_HI      = jnp.float32(TARGET_EVADE_INTERVAL_HI)
+
+    _NO_SELF = jnp.logical_not(jnp.eye(3, dtype=jnp.bool_))
+
+    @jax.jit
+    def _inner(params, drone_starts, target_starts,
+               rand_intervals, rand_biases, rand_turn_dirs, rand_turn_periods,
+               init_evasion_intervals, flare_headings, flare_intervals,
+               init_target_angles):   # ← NEW argument
+
+        nav_gain           = params[0]
+        eta_scale          = params[1]
+        cutoff_weight      = params[2]
+        closing_rate_gain  = params[3]
+        throttle_far       = params[4]
+        throttle_near      = params[5]
+        throttle_trans_dist= params[6]
+        accel_trigger      = params[7]
+        accel_budget       = params[8]
+        burst_magnitude    = params[9]
+        drone_inertia      = params[10]
+        support_radius     = params[11]
+        support_threshold  = params[12]
+        support_weight     = params[13]
+        assign_hysteresis  = params[14]
+        role_switch_hyst   = params[15]
+        min_drone_sep      = params[16]
+        flare_detect_thresh= params[17]
+        flare_ignore_time  = params[18]
+        flare_reacq_rate   = params[19]
+
+        dx0 = drone_starts[:, 0]
+        dy0 = drone_starts[:, 1]
+        tx0 = target_starts[:, 0]
+        ty0 = target_starts[:, 1]
+
+        def init_drone_angle(di):
+            d0 = jnp.sqrt((dx0[di]-tx0[0])**2 + (dy0[di]-ty0[0])**2)
+            d1 = jnp.sqrt((dx0[di]-tx0[1])**2 + (dy0[di]-ty0[1])**2)
+            tgt = jnp.where(d0 < d1, jnp.int32(0), jnp.int32(1))
+            ang = jnp.arctan2(ty0[tgt] - dy0[di], tx0[tgt] - dx0[di])
+            return ang, tgt
+
+        a0, t0 = init_drone_angle(0)
+        a1, t1 = init_drone_angle(1)
+        a2, t2 = init_drone_angle(2)
+
+        drone_angle_init = jnp.array([a0, a1, a2], dtype=jnp.float32)
+        assignment_init  = jnp.array([t0, t1, t2], dtype=jnp.int32)
+        drone_speed_init = jnp.full((3,), _MNS)
+        dvx_init = jnp.cos(drone_angle_init) * drone_speed_init
+        dvy_init = jnp.sin(drone_angle_init) * drone_speed_init
+
+        # ← use passed-in init_target_angles instead of computing from centroid
+        target_speed_init = jnp.full((2,), _MNS)
+        tvx_init = jnp.cos(init_target_angles) * target_speed_init
+        tvy_init = jnp.sin(init_target_angles) * target_speed_init
+
+        los_prev_init = jnp.array([
+            jnp.arctan2(ty0[assignment_init[i]] - dy0[i],
+                        tx0[assignment_init[i]] - dx0[i])
+            for i in range(3)
+        ], dtype=jnp.float32)
+
+        dist_prev_init = jnp.array([
+            jnp.sqrt((dx0[i]-tx0[assignment_init[i]])**2 +
+                     (dy0[i]-ty0[assignment_init[i]])**2)
+            for i in range(3)
+        ], dtype=jnp.float32)
+
+        init_carry = SimState(
+            k             = jnp.int32(0),
+            dx            = dx0,
+            dy            = dy0,
+            dvx           = dvx_init,
+            dvy           = dvy_init,
+            drone_speed   = drone_speed_init,
+            drone_angle   = drone_angle_init,
+            accel_used    = jnp.zeros((3,), dtype=jnp.float32),
+            tx            = tx0,
+            ty            = ty0,
+            tvx           = tvx_init,
+            tvy           = tvy_init,
+            target_speed  = target_speed_init,
+            target_angle  = init_target_angles,
+            burst_cd      = jnp.zeros((2,), dtype=jnp.int32),
+            evasion_heading     = init_target_angles,
+            evasion_timer       = jnp.zeros((2,), dtype=jnp.float32),
+            evasion_interval    = init_evasion_intervals.astype(jnp.float32),
+            evasion_turn_dir    = jnp.ones((2,),  dtype=jnp.float32),
+            evasion_turn_timer  = jnp.zeros((2,), dtype=jnp.float32),
+            evasion_turn_period = rand_turn_periods[:, 0],
+            target_alive  = jnp.ones((2,), dtype=jnp.bool_),
+            assignment    = assignment_init,
+            los_prev      = los_prev_init,
+            dist_prev     = dist_prev_init,
+            flare_remaining   = jnp.full((2,), FLARE_COUNT_MAX, dtype=jnp.int32),
+            flare_active      = jnp.zeros((2,), dtype=jnp.bool_),
+            flare_timer       = jnp.zeros((2,), dtype=jnp.float32),
+            flare_x           = jnp.array(tx0, dtype=jnp.float32),
+            flare_y           = jnp.array(ty0, dtype=jnp.float32),
+            flare_heading     = jnp.zeros((2,), dtype=jnp.float32),
+            flare_cd          = jnp.zeros((2,), dtype=jnp.int32),
+            last_flare_threat = jnp.zeros((2,), dtype=jnp.float32),  # ← NEW
+            drone_fooled      = jnp.zeros((3,), dtype=jnp.bool_),
+            drone_flare_timer = jnp.zeros((3,), dtype=jnp.float32),
+            rand_idx          = jnp.zeros((2,), dtype=jnp.int32),
+            intercept_time    = jnp.full((2,), _T, dtype=jnp.float32),
+            all_intercepted   = jnp.array(False, dtype=jnp.bool_),
+            is_support        = jnp.zeros((3,), dtype=jnp.bool_),
+        )
+
+        def _step(c):
+            k = c.k
+            t = k.astype(jnp.float32) * _dt
+
+            dx = c.dx; dy = c.dy
+            dvx = c.dvx; dvy = c.dvy
+            drone_speed = c.drone_speed
+            drone_angle = c.drone_angle
+            accel_used  = c.accel_used
+            tx = c.tx; ty = c.ty
+            tvx = c.tvx; tvy = c.tvy
+            target_speed = c.target_speed
+            target_angle = c.target_angle
+            burst_cd     = c.burst_cd
+            target_alive = c.target_alive
+            assignment   = c.assignment
+            los_prev     = c.los_prev
+            dist_prev    = c.dist_prev
+            flare_remaining   = c.flare_remaining
+            flare_active      = c.flare_active
+            flare_timer       = c.flare_timer
+            flare_x           = c.flare_x
+            flare_y           = c.flare_y
+            flare_heading     = c.flare_heading
+            flare_cd          = c.flare_cd
+            last_flare_threat = c.last_flare_threat   # ← NEW
+            drone_fooled      = c.drone_fooled
+            drone_flare_timer = c.drone_flare_timer
+            evasion_heading     = c.evasion_heading
+            evasion_timer       = c.evasion_timer
+            evasion_interval    = c.evasion_interval
+            evasion_turn_dir    = c.evasion_turn_dir
+            evasion_turn_timer  = c.evasion_turn_timer
+            evasion_turn_period = c.evasion_turn_period
+            rand_idx            = c.rand_idx
+            intercept_time      = c.intercept_time
+
+            # ══════════════════════════════════════════════════
+            # STEP 1: distance matrix (3,2)
+            # ══════════════════════════════════════════════════
+            dist_matrix = jnp.sqrt(
+                (dx[:, None] - tx[None, :])**2 +
+                (dy[:, None] - ty[None, :])**2
+            )
+
+            # ══════════════════════════════════════════════════
+            # STEP 2: intercept check
+            # ══════════════════════════════════════════════════
+            just_caught = jnp.any(
+                jnp.logical_and(dist_matrix < _IR, target_alive[None, :]),
+                axis=0
+            )
+            intercept_time = jnp.where(
+                jnp.logical_and(just_caught, target_alive),
+                t, intercept_time
+            )
+            target_alive    = jnp.where(just_caught,
+                                        jnp.array(False, dtype=jnp.bool_),
+                                        target_alive)
+            all_intercepted = jnp.logical_not(jnp.any(target_alive))
+
+            # ══════════════════════════════════════════════════
+            # STEP 3: ROLE ASSIGNMENT
+            # ══════════════════════════════════════════════════
+            dist_eff   = jnp.where(target_alive[None, :],
+                                   dist_matrix, jnp.float32(1e9))
+            raw_assign = jnp.argmin(dist_eff, axis=1).astype(jnp.int32)
+
+            curr_d    = dist_matrix[jnp.arange(3), assignment]
+            new_d     = dist_matrix[jnp.arange(3), raw_assign]
+            forced    = jnp.logical_not(target_alive[assignment])
+            voluntary = new_d < curr_d - assign_hysteresis
+            cand      = jnp.where(jnp.logical_or(forced, voluntary),
+                                  raw_assign, assignment)
+
+            def resolve_pair_v(ai, aj, di, dj):
+                same        = (ai == aj)
+                other       = jnp.int32(1) - ai
+                other_alive = target_alive[other]
+                di_farther  = dist_matrix[di, ai] > dist_matrix[dj, ai]
+                new_aj = jnp.where(
+                    jnp.logical_and(jnp.logical_and(same, other_alive), di_farther),
+                    other, aj)
+                new_ai = jnp.where(
+                    jnp.logical_and(jnp.logical_and(same, other_alive),
+                                    jnp.logical_not(di_farther)),
+                    other, ai)
+                return new_ai, new_aj
+
+            c0, c1 = resolve_pair_v(cand[0], cand[1], 0, 1)
+            c0, c2 = resolve_pair_v(c0,      cand[2], 0, 2)
+            c1, c2 = resolve_pair_v(c1,      c2,      1, 2)
+            cand   = jnp.array([c0, c1, c2], dtype=jnp.int32)
+
+            dist_to_my_target = dist_matrix[:, cand]
+            my_dist           = dist_matrix[jnp.arange(3), cand]
+            others_closer     = dist_to_my_target < my_dist[None, :]
+            same_target       = (cand[None, :] == cand[:, None])
+            red = jnp.sum(
+                jnp.logical_and(jnp.logical_and(others_closer, same_target), _NO_SELF),
+                axis=0
+            ).astype(jnp.int32)
+
+            max_red       = jnp.max(red)
+            has_redundant = max_red > jnp.int32(0)
+
+            support_is_2  = jnp.logical_and(red[2] == max_red, has_redundant)
+            support_is_1  = jnp.logical_and(
+                jnp.logical_and(red[1] == max_red, has_redundant),
+                jnp.logical_not(support_is_2))
+            support_is_0  = jnp.logical_and(
+                jnp.logical_and(red[0] == max_red, has_redundant),
+                jnp.logical_not(jnp.logical_or(support_is_1, support_is_2)))
+
+            is_support = jnp.array([support_is_0, support_is_1, support_is_2],
+                                   dtype=jnp.bool_)
+
+            d_eff      = jnp.where(is_support, jnp.float32(-1.0),
+                                   dist_matrix[jnp.arange(3), cand])
+            struggling = jnp.argmax(d_eff).astype(jnp.int32)
+            help_tgt   = cand[struggling]
+
+            support_drone_idx    = jnp.argmax(is_support).astype(jnp.int32)
+            dist_support_to_help = dist_matrix[support_drone_idx, help_tgt]
+            support_in_range     = dist_support_to_help < support_radius
+            is_support = jnp.where(support_in_range, is_support,
+                                   jnp.zeros((3,), dtype=jnp.bool_))
+
+            assignment = jnp.where(is_support, help_tgt, cand)
+
+            # ══════════════════════════════════════════════════
+            # STEP 4: TARGET EVASION
+            # ══════════════════════════════════════════════════
+            threat_matrix = jnp.maximum(
+                jnp.float32(0.0),
+                jnp.float32(1.0) - dist_matrix / _T_THREAT_R
+            )
+            drone_threat = jnp.max(threat_matrix, axis=0)   # (2,)
+
+            sep   = jnp.array([tx[0]-tx[1], ty[0]-ty[1]])
+            sep_n = jnp.sqrt(sep[0]**2 + sep[1]**2) + jnp.float32(1e-9)
+            t_sep_dir = jnp.array([
+                [ sep[0]/sep_n,  sep[1]/sep_n],
+                [-sep[0]/sep_n, -sep[1]/sep_n],
+            ], dtype=jnp.float32)
+
+            evasion_timer      = evasion_timer      + _dt
+            evasion_turn_timer = evasion_turn_timer + _dt
+
+            new_ri = jnp.minimum(rand_idx + jnp.int32(1),
+                                 jnp.int32(rand_turn_periods.shape[1]-1))
+            turn_expired        = evasion_turn_timer >= evasion_turn_period
+            evasion_turn_timer  = jnp.where(turn_expired, jnp.float32(0.0), evasion_turn_timer)
+            evasion_turn_period = jnp.where(turn_expired,
+                                            rand_turn_periods[jnp.arange(2), new_ri],
+                                            evasion_turn_period)
+            evasion_turn_dir    = jnp.where(turn_expired,
+                                            rand_turn_dirs[jnp.arange(2), new_ri],
+                                            evasion_turn_dir)
+            rand_idx = jnp.where(turn_expired, new_ri, rand_idx)
+
+            th_sum = jnp.sum(threat_matrix, axis=0) + jnp.float32(1e-9)
+            tcx    = jnp.sum(threat_matrix * dx[:, None], axis=0) / th_sum
+            tcy    = jnp.sum(threat_matrix * dy[:, None], axis=0) / th_sum
+
+            away   = jnp.stack([tx - tcx, ty - tcy], axis=1)
+            away_n = jnp.sqrt(away[:, 0]**2 + away[:, 1]**2)[:, None] + jnp.float32(1e-9)
+            away   = away / away_n
+
+            perp      = jnp.stack([-away[:, 1]*evasion_turn_dir,
+                                    away[:, 0]*evasion_turn_dir], axis=1)
+            blend     = _T_BLEND * drone_threat
+            td_threat = (away * (jnp.float32(1.0) - drone_threat[:, None])
+                         + perp * blend[:, None])
+            td_threat_n = jnp.sqrt(td_threat[:, 0]**2 + td_threat[:, 1]**2)[:, None] + jnp.float32(1e-9)
+            td_threat   = td_threat / td_threat_n
+
+            new_ri_e = jnp.minimum(rand_idx + jnp.int32(1),
+                                   jnp.int32(rand_intervals.shape[1]-1))
+
+            blended_interval = (
+                _T_CI_LO + (_T_CI_HI - _T_CI_LO) * (jnp.float32(1.0) - drone_threat)
+            ) * (jnp.float32(1.0) - drone_threat) + (
+                _T_EI_LO + (_T_EI_HI - _T_EI_LO) * drone_threat
+            ) * drone_threat
+
+            evade_expired = evasion_timer >= evasion_interval
+            should_update = jnp.logical_and(
+                evade_expired,
+                jnp.logical_or(
+                    drone_threat > jnp.float32(0.25),
+                    evasion_timer > jnp.float32(10.0)
+                )
+            )
+
+            evasion_timer    = jnp.where(should_update, jnp.float32(0.0), evasion_timer)
+            evasion_interval = jnp.where(should_update, blended_interval, evasion_interval)
+
+            base_flee  = jnp.arctan2(away[:, 1], away[:, 0])
+            bias_scale = jnp.float32(0.1) + drone_threat * jnp.float32(0.7)
+            new_heading = base_flee + rand_biases[jnp.arange(2), new_ri_e] * bias_scale
+
+            evasion_heading = jnp.where(should_update, new_heading, evasion_heading)
+            rand_idx        = jnp.where(should_update, new_ri_e, rand_idx)
+
+            td_flee   = jnp.stack([jnp.cos(evasion_heading),
+                                   jnp.sin(evasion_heading)], axis=1)
+            td_flee   = (td_flee * (jnp.float32(1.0) - _T_COORD_SEP)
+                         + t_sep_dir * _T_COORD_SEP)
+            td_flee_n = jnp.sqrt(td_flee[:, 0]**2 + td_flee[:, 1]**2)[:, None] + jnp.float32(1e-9)
+            td_flee   = td_flee / td_flee_n
+
+            # ← updated evade blend threshold: 0.1/0.2 instead of 0.25/0.25
+            evade_blend = jnp.clip(
+                (drone_threat - jnp.float32(0.1)) / jnp.float32(0.2),
+                jnp.float32(0.0), jnp.float32(1.0)
+            )
+            td = td_flee * (jnp.float32(1.0) - evade_blend[:, None]) + td_threat * evade_blend[:, None]
+            td_n = jnp.sqrt(td[:, 0]**2 + td[:, 1]**2)[:, None] + jnp.float32(1e-9)
+            td   = td / td_n
+
+            target_inertia = (_T_IN_CRUISE * (jnp.float32(1.0) - drone_threat)
+                              + _T_IN_EVADE * drone_threat)
+
+            mtt = jnp.clip(
+                _MXTRN_TGT * (_MNS / (target_speed + jnp.float32(1e-9))),
+                jnp.float32(0.5), _MXTRN_TGT
+            ) * _dt
+            des_angle   = jnp.arctan2(td[:, 1], td[:, 0])
+            diff        = (des_angle - target_angle + jnp.pi) % (jnp.float32(2.0)*jnp.pi) - jnp.pi
+            diff        = jnp.clip(diff, -mtt, mtt)
+            t_angle_new = target_angle + diff
+            tdir        = jnp.stack([jnp.cos(t_angle_new),
+                                     jnp.sin(t_angle_new)], axis=1)
+
+            target_throttle = _T_CRUIS_THR + (jnp.float32(1.0) - _T_CRUIS_THR) * drone_threat
+
+            turn_load_t = jnp.abs(diff) / (jnp.pi + jnp.float32(1e-9))
+            drag_t  = (jnp.float32(0.5)*_RHO*_CD0*_FA * target_speed**2
+                       * (jnp.float32(1.0) + jnp.float32(2.5)*turn_load_t))
+            accel_t = jnp.maximum(jnp.float32(-8.0),
+                                  (_MT_TGT * target_throttle - drag_t) / _TM)
+
+            burst_cd   = jnp.maximum(jnp.int32(0), burst_cd - jnp.int32(1))
+            min_dist_j = jnp.min(dist_matrix, axis=0)
+            do_burst_t = jnp.logical_and(min_dist_j < _T_BURST_THR,
+                                         burst_cd == jnp.int32(0))
+            accel_t  = jnp.where(do_burst_t, accel_t + _T_BURST_MAG, accel_t)
+            burst_cd = jnp.where(do_burst_t, jnp.int32(15), burst_cd)
+
+            t_speed_new = jnp.clip(target_speed + accel_t*_dt, _MNS, _MS_TGT)
+            tvx_des     = tdir[:, 0] * t_speed_new
+            tvy_des     = tdir[:, 1] * t_speed_new
+            tvx_new     = tvx*target_inertia + tvx_des*(jnp.float32(1.0)-target_inertia)
+            tvy_new     = tvy*target_inertia + tvy_des*(jnp.float32(1.0)-target_inertia)
+            t_speed_new = jnp.clip(jnp.sqrt(tvx_new**2+tvy_new**2), _MNS, _MS_TGT)
+            t_angle_new = jnp.arctan2(tvy_new, tvx_new)
+
+            alive_f      = target_alive.astype(jnp.float32)
+            tx = jnp.where(target_alive, tx + tvx_new*_dt*alive_f, tx)
+            ty = jnp.where(target_alive, ty + tvy_new*_dt*alive_f, ty)
+            tvx          = jnp.where(target_alive, tvx_new, tvx)
+            tvy          = jnp.where(target_alive, tvy_new, tvy)
+            target_speed = jnp.where(target_alive, t_speed_new, target_speed)
+            target_angle = jnp.where(target_alive, t_angle_new, target_angle)
+
+            # ══════════════════════════════════════════════════
+            # STEP 5: FLARE LOGIC (updated)
+            # ══════════════════════════════════════════════════
+            fc_j      = jnp.maximum(jnp.int32(0), flare_cd - jnp.int32(1))
+            can_flare = jnp.logical_and(
+                jnp.logical_and(flare_remaining > jnp.int32(0),
+                                fc_j == jnp.int32(0)),
+                jnp.logical_and(target_alive, jnp.logical_not(flare_active))
+            )
+            # ← combine A+C: threshold 0.3, pulse +0.2 above last deploy threat
+            should_deploy = jnp.logical_and(
+                can_flare,
+                jnp.logical_and(
+                    drone_threat > jnp.float32(0.3),                     # ← was 0.5
+                    drone_threat > last_flare_threat + jnp.float32(0.2)  # ← pulse trigger
+                )
+            )
+
+            fh_now = flare_headings[jnp.arange(2), rand_idx]
+            new_fx = tx + jnp.cos(fh_now) * jnp.float32(20.0)
+            new_fy = ty + jnp.sin(fh_now) * jnp.float32(20.0)
+
+            flare_x           = jnp.where(should_deploy, new_fx, flare_x)
+            flare_y           = jnp.where(should_deploy, new_fy, flare_y)
+            flare_heading     = jnp.where(should_deploy, fh_now, flare_heading)
+            flare_active      = jnp.where(should_deploy,
+                                          jnp.array(True, dtype=jnp.bool_), flare_active)
+            flare_timer       = jnp.where(should_deploy, jnp.float32(0.0), flare_timer)
+            flare_remaining   = jnp.where(should_deploy,
+                                          flare_remaining - jnp.int32(1), flare_remaining)
+            flare_cd          = jnp.where(should_deploy, jnp.int32(25), fc_j)  # ← was 60
+            # ← update last_flare_threat on deploy
+            last_flare_threat = jnp.where(should_deploy, drone_threat, last_flare_threat)
+
+            flare_timer  = flare_timer + _dt
+            flare_x      = flare_x + jnp.cos(flare_heading) * _FD * _dt
+            flare_y      = flare_y + jnp.sin(flare_heading) * _FD * _dt
+            flare_active = jnp.where(flare_timer > flare_ignore_time,
+                                     jnp.array(False, dtype=jnp.bool_), flare_active)
+
+            # ══════════════════════════════════════════════════
+            # STEP 6: DRONE FLARE DECEPTION
+            # ══════════════════════════════════════════════════
+            tgt_idx   = assignment
+            los_real  = jnp.arctan2(ty[tgt_idx] - dy, tx[tgt_idx] - dx)
+            los_ghost = jnp.arctan2(flare_y[tgt_idx] - dy, flare_x[tgt_idx] - dx)
+            los_jump  = jnp.abs(
+                (los_ghost - los_real + jnp.pi) % (jnp.float32(2.0)*jnp.pi) - jnp.pi
+            )
+            newly_fooled = jnp.logical_and(
+                jnp.logical_and(flare_active[tgt_idx], los_jump < flare_detect_thresh),
+                jnp.logical_not(drone_fooled)
+            )
+            drone_fooled      = jnp.where(newly_fooled,
+                                          jnp.array(True, dtype=jnp.bool_), drone_fooled)
+            drone_flare_timer = jnp.where(newly_fooled, jnp.float32(0.0), drone_flare_timer)
+            drone_flare_timer = drone_flare_timer + _dt
+            drone_fooled      = jnp.where(drone_flare_timer > flare_ignore_time,
+                                          jnp.array(False, dtype=jnp.bool_), drone_fooled)
+
+            # ══════════════════════════════════════════════════
+            # STEP 7: DRONE GUIDANCE
+            # ══════════════════════════════════════════════════
+            reacq_blend = jnp.where(
+                drone_fooled,
+                jnp.float32(0.0),
+                jnp.minimum(drone_flare_timer * flare_reacq_rate, jnp.float32(1.0))
+            )
+            aim_tx = reacq_blend*tx[tgt_idx] + (jnp.float32(1.0)-reacq_blend)*flare_x[tgt_idx]
+            aim_ty = reacq_blend*ty[tgt_idx] + (jnp.float32(1.0)-reacq_blend)*flare_y[tgt_idx]
+
+            tv_n    = jnp.sqrt(tvx[tgt_idx]**2 + tvy[tgt_idx]**2) + jnp.float32(1e-9)
+            block_x = aim_tx + (tvx[tgt_idx]/tv_n) * support_threshold
+            block_y = aim_ty + (tvy[tgt_idx]/tv_n) * support_threshold
+            final_aim_x = jnp.where(is_support,
+                (jnp.float32(1.0)-support_weight)*aim_tx + support_weight*block_x, aim_tx)
+            final_aim_y = jnp.where(is_support,
+                (jnp.float32(1.0)-support_weight)*aim_ty + support_weight*block_y, aim_ty)
+
+            rx_i     = tx[tgt_idx] - dx
+            ry_i     = ty[tgt_idx] - dy
+            dist_i   = jnp.sqrt(rx_i**2 + ry_i**2)
+            away_n_i = dist_i + jnp.float32(1e-9)
+
+            los_i          = jnp.arctan2(ry_i, rx_i)
+            d_los          = (los_i - los_prev + jnp.pi) % (jnp.float32(2.0)*jnp.pi) - jnp.pi
+            los_rate_i     = d_los / (_dt + jnp.float32(1e-9))
+            closing_rate_i = (dist_prev - dist_i) / (_dt + jnp.float32(1e-9))
+            los_prev       = los_i
+            dist_prev      = dist_i
+
+            eta_i = dist_i / (drone_speed + jnp.float32(1e-9))
+            ipx   = final_aim_x + tvx[tgt_idx]*eta_i*eta_scale
+            ipy   = final_aim_y + tvy[tgt_idx]*eta_i*eta_scale
+            cut_n = jnp.sqrt(tvx[tgt_idx]**2 + tvy[tgt_idx]**2) + jnp.float32(1e-9)
+            pcx   = final_aim_x + (tvx[tgt_idx]/cut_n)*cutoff_weight*jnp.float32(80.0)
+            pcy   = final_aim_y + (tvy[tgt_idx]/cut_n)*cutoff_weight*jnp.float32(80.0)
+            aim_x = (jnp.float32(1.0)-cutoff_weight)*ipx + cutoff_weight*pcx
+            aim_y = (jnp.float32(1.0)-cutoff_weight)*ipy + cutoff_weight*pcy
+
+            des   = jnp.stack([aim_x-dx, aim_y-dy], axis=1)
+            des_n = jnp.sqrt(des[:, 0]**2 + des[:, 1]**2)[:, None] + jnp.float32(1e-9)
+            des   = des / des_n
+
+            pn_turn     = nav_gain * los_rate_i
+            bd_i        = jnp.arctan2(des[:, 1], des[:, 0]) - drone_angle
+            bd_i        = (bd_i + jnp.pi) % (jnp.float32(2.0)*jnp.pi) - jnp.pi
+            mtd_i       = jnp.clip(
+                _MXTRN * (_MNS / (drone_speed + jnp.float32(1e-9))),
+                jnp.float32(0.5), _MXTRN
+            ) * _dt
+            d_angle_new = drone_angle + jnp.clip(bd_i + pn_turn*_dt, -mtd_i, mtd_i)
+            dhx = jnp.cos(d_angle_new); dhy = jnp.sin(d_angle_new)
+
+            dist_blend = jnp.clip(
+                (throttle_trans_dist - dist_i) / (throttle_trans_dist + jnp.float32(1e-9)),
+                jnp.float32(0.0), jnp.float32(1.0)
+            )
+            effective_throttle = (throttle_far * (jnp.float32(1.0) - dist_blend)
+                                  + throttle_near * dist_blend)
+
+            turn_load_d = jnp.abs(bd_i) / (jnp.pi + jnp.float32(1e-9))
+            drag_d  = (jnp.float32(0.5)*_RHO*_CD0*_FA * drone_speed**2
+                       * (jnp.float32(1.0) + jnp.float32(2.5)*turn_load_d))
+            accel_d = (_MT*effective_throttle - drag_d) / _DM
+            accel_d += jnp.clip(-closing_rate_gain*closing_rate_i,
+                                 jnp.float32(0.0), jnp.float32(8.0))
+            accel_d = jnp.maximum(jnp.float32(-8.0), accel_d)
+
+            align_i = dhx*(rx_i/away_n_i) + dhy*(ry_i/away_n_i)
+            accel_d = jnp.where(align_i > jnp.float32(0.95),
+                                accel_d*jnp.float32(0.8),
+                                accel_d*jnp.float32(1.2))
+
+            do_burst  = jnp.logical_and(
+                jnp.logical_and(dist_i <= accel_trigger, accel_used < accel_budget),
+                align_i > jnp.float32(0.6)
+            )
+            accel_d    = jnp.where(do_burst, accel_d + burst_magnitude, accel_d)
+            accel_used = jnp.where(do_burst,
+                                   (accel_used + _dt).astype(jnp.float32), accel_used)
+
+            d_speed_new = jnp.clip(drone_speed+accel_d*_dt, _MNS, _MS*jnp.float32(1.25))
+            dvx_des     = dhx * d_speed_new
+            dvy_des     = dhy * d_speed_new
+            dvx_new     = dvx*drone_inertia + dvx_des*(jnp.float32(1.0)-drone_inertia)
+            dvy_new     = dvy*drone_inertia + dvy_des*(jnp.float32(1.0)-drone_inertia)
+            d_speed_new = jnp.clip(jnp.sqrt(dvx_new**2+dvy_new**2),
+                                   _MNS, _MS*jnp.float32(1.25))
+            d_angle_new = jnp.arctan2(dvy_new, dvx_new)
+            dx_new      = dx + dvx_new*_dt
+            dy_new      = dy + dvy_new*_dt
+
+            return SimState(
+                k             = k + jnp.int32(1),
+                dx            = dx_new.astype(jnp.float32),
+                dy            = dy_new.astype(jnp.float32),
+                dvx           = dvx_new.astype(jnp.float32),
+                dvy           = dvy_new.astype(jnp.float32),
+                drone_speed   = d_speed_new.astype(jnp.float32),
+                drone_angle   = d_angle_new.astype(jnp.float32),
+                accel_used    = accel_used,
+                tx            = tx,          ty           = ty,
+                tvx           = tvx,         tvy          = tvy,
+                target_speed  = target_speed,
+                target_angle  = target_angle,
+                burst_cd      = burst_cd,
+                evasion_heading     = evasion_heading,
+                evasion_timer       = evasion_timer,
+                evasion_interval    = evasion_interval,
+                evasion_turn_dir    = evasion_turn_dir,
+                evasion_turn_timer  = evasion_turn_timer,
+                evasion_turn_period = evasion_turn_period,
+                target_alive  = target_alive,
+                assignment    = assignment,
+                los_prev      = los_prev,
+                dist_prev     = dist_prev,
+                flare_remaining   = flare_remaining,
+                flare_active      = flare_active,
+                flare_timer       = flare_timer,
+                flare_x           = flare_x,
+                flare_y           = flare_y,
+                flare_heading     = flare_heading,
+                flare_cd          = flare_cd,
+                last_flare_threat = last_flare_threat,   # ← NEW
+                drone_fooled      = drone_fooled,
+                drone_flare_timer = drone_flare_timer,
+                rand_idx          = rand_idx,
+                intercept_time    = intercept_time,
+                all_intercepted   = all_intercepted,
+                is_support        = is_support,
+            )
+
+        final_carry, _ = jax.lax.scan(
+            lambda carry, _: (_step(carry), None),
+            init_carry, None, length=n_steps_val
+        )
+        return jnp.mean(final_carry.intercept_time)
+
+    return _inner
+
+
+_SIM_T     = 90.0
+_SIM_DT    = 0.2
+_MAX_STEPS = int(_SIM_T / _SIM_DT)
+
+simulate_pursuit_jax = _make_simulate(T_val=_SIM_T, dt_val=_SIM_DT, ir_val=1.0)
+
+
+def _compute_target_init_angles(drone_starts, target_starts, noise_rad=np.pi/6):
+    """
+    Compute initial target headings pointing toward drone centroid
+    with ±noise_rad uniform noise.
+    drone_starts:  (3,2) numpy
+    target_starts: (2,2) numpy
+    returns:       (2,) numpy float32
+    """
+    drone_cx = np.mean(drone_starts[:, 0])
+    drone_cy = np.mean(drone_starts[:, 1])
+    angles = np.array([
+        np.arctan2(drone_cy - target_starts[j, 1],
+                   drone_cx - target_starts[j, 0])
+        for j in range(2)
+    ], dtype=np.float32)
+    return angles   # caller adds per-scenario noise
+
+
+def simulate_pursuit(params,
+                     T=90.0, dt=0.2,
+                     drone_starts=None,
+                     target_starts=None,
+                     intercept_radius=1.0,
+                     rng_seed=0):
+    rng       = np.random.default_rng(rng_seed)
+    max_steps = int(T / dt) + 10
+
+    rand_intervals    = rng.uniform(0.0,  1.0,         (2, max_steps)).astype(np.float32)
+    rand_biases       = rng.uniform(-1.0, 1.0,         (2, max_steps)).astype(np.float32)
+    rand_turn_dirs    = rng.choice(np.array([-1., 1.]), (2, max_steps)).astype(np.float32)
+    rand_turn_periods = rng.uniform(1.5,  3.0,         (2, max_steps)).astype(np.float32)
+    flare_headings    = rng.uniform(0.0,  2*np.pi,     (2, max_steps)).astype(np.float32)
+    flare_intervals   = rng.uniform(8.0,  25.0,        (2, max_steps)).astype(np.float32)
+
+    init_evasion_intervals = rng.uniform(8.0, 15.0, (2,)).astype(np.float32)
+
+    if drone_starts is None:
+        drone_starts = np.array([
+            [  0.,   0.],
+            [ 50.,   0.],
+            [ 25.,  50.],
+        ], dtype=np.float32)
+
+    if target_starts is None:
+        target_starts = np.array([
+            [600., 200.],
+            [500., 400.],
+        ], dtype=np.float32)
+
+    # ← compute toward-drone headings + ±30° noise
+    base_angles = _compute_target_init_angles(drone_starts, target_starts)
+    noise       = rng.uniform(-np.pi/6, np.pi/6, (2,)).astype(np.float32)
+    init_target_angles = (base_angles + noise).astype(np.float32)
+
+    return simulate_pursuit_jax(
+        jnp.array(params,               dtype=jnp.float32),
+        jnp.array(drone_starts,         dtype=jnp.float32),
+        jnp.array(target_starts,        dtype=jnp.float32),
+        jnp.array(rand_intervals,       dtype=jnp.float32),
+        jnp.array(rand_biases,          dtype=jnp.float32),
+        jnp.array(rand_turn_dirs,       dtype=jnp.float32),
+        jnp.array(rand_turn_periods,    dtype=jnp.float32),
+        jnp.array(init_evasion_intervals, dtype=jnp.float32),
+        jnp.array(flare_headings,       dtype=jnp.float32),
+        jnp.array(flare_intervals,      dtype=jnp.float32),
+        jnp.array(init_target_angles,   dtype=jnp.float32),  # ← NEW
+    )
+
+# ============================================================
+# 2. FITNESS + SCENARIOS
+# ============================================================
+PARAM_DIM = 20
+
+# indices:
+#  0  nav_gain              (PN navigation gain)
+#  1  eta_scale             (intercept prediction scale)
+#  2  cutoff_weight         (cutoff vs intercept aim blend)
+#  3  closing_rate_gain
+#  4  throttle_far          (drone throttle when far)
+#  5  throttle_near         (drone throttle when close)
+#  6  throttle_trans_dist   (distance to transition throttle)
+#  7  accel_trigger         (drone burst trigger distance)
+#  8  accel_budget          (drone burst time budget)
+#  9  burst_magnitude       (drone burst power)
+# 10  drone_inertia         (drone velocity smoothing)
+# 11  support_radius        (range within which support role activates)
+# 12  support_threshold     (how far ahead support drone positions)
+# 13  support_weight        (intercept vs blocking blend)
+# 14  assign_hysteresis     (distance gap to switch target)
+# 15  role_switch_hyst      (gap needed to switch roles)
+# 16  min_drone_sep         (minimum spacing between drones)
+# 17  flare_detect_thresh   (LOS jump sensitivity in radians)
+# 18  flare_ignore_time     (seconds to track ghost)
+# 19  flare_reacq_rate      (reacquisition blend rate)
+
+PARAM_LOW = jnp.array([
+    1.0,  0.2,  0.0,  0.1,   # guidance
+    0.5,  0.7,  50.0,         # throttle
+    10.0, 3.0,  5.0,  0.5,   # burst + inertia
+    30.0, 20.0, 0.0,          # support
+    10.0, 5.0,  20.0,         # hysteresis + separation
+    0.1,  0.5,  0.1,          # flare
+], dtype=jnp.float32)
+
+PARAM_HIGH = jnp.array([
+    6.0,  1.0,  1.0,  1.0,   # guidance
+    1.0,  1.0,  200.0,        # throttle
+    80.0, 15.0, 25.0, 0.95,  # burst + inertia
+    150.0, 150.0, 1.0,        # support
+    80.0,  50.0, 100.0,       # hysteresis + separation
+    1.5,   4.0,  1.0,         # flare
+], dtype=jnp.float32)
+
+
+
+# ============================================================
+# 3. BATCHED FITNESS  (vmap over population)
+# ============================================================
+from jax import vmap, jit
+
+_simulate_batch = vmap(simulate_pursuit_jax,
+    in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+_simulate_batch_scenarios = vmap(_simulate_batch,
+    in_axes=(None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+def _compute_scenario_init_angles(drone_starts_np, target_starts_np, noise_rad=np.pi/6):
+    drone_cx = np.mean(drone_starts_np[:, 0])
+    drone_cy = np.mean(drone_starts_np[:, 1])
+    return np.array([
+        np.arctan2(drone_cy - target_starts_np[j, 1],
+                   drone_cx - target_starts_np[j, 0])
+        for j in range(2)
+    ], dtype=np.float32)
+
+def _make_rand_batch(n_scenarios, pop_size, max_steps, key,
+                     scenario_base_angles):
+    key, k1, k2, k3, k4, k5, k6, k7, k8 = jax.random.split(key, 9)
+    shape3 = (n_scenarios, pop_size, 2, max_steps)
+    shape2 = (n_scenarios, pop_size, 2)
+
+    noise = jax.random.uniform(k8, shape2,
+                               minval=-np.pi/6, maxval=np.pi/6)
+    base  = jnp.array(scenario_base_angles, dtype=jnp.float32)    # (n_sc, 2) or (pop, 2)
+    init_target_angles = base[:, None, :] + noise                  # (n_sc, pop, 2)
+
+    return (
+        jax.random.uniform(k1, shape3, minval=0.0,      maxval=1.0),
+        jax.random.uniform(k2, shape3, minval=-1.0,     maxval=1.0),
+        jnp.where(jax.random.uniform(k3, shape3) > 0.5,
+                  jnp.float32(1.0), jnp.float32(-1.0)),
+        jax.random.uniform(k4, shape3, minval=1.5,      maxval=3.0),
+        jax.random.uniform(k5, shape2, minval=8.0,      maxval=15.0),
+        jax.random.uniform(k6, shape3, minval=0.0,      maxval=2*jnp.pi),
+        jax.random.uniform(k7, shape3, minval=8.0,      maxval=25.0),
+        init_target_angles,
+    )
+
+# Each scenario: (3 drone starts, 2 target starts) — all at 600-800m
+EVAL_SCENARIOS = [
+    (
+        jnp.array([[  0.,   0.], [ 50.,   0.], [ 25.,  50.]], dtype=jnp.float32),
+        jnp.array([[650., 300.], [550., 500.]], dtype=jnp.float32)
+    ),
+    (
+        jnp.array([[  0., 300.], [  0., 200.], [ 50., 250.]], dtype=jnp.float32),
+        jnp.array([[700., 100.], [650., 550.]], dtype=jnp.float32)
+    ),
+    (
+        jnp.array([[100.,   0.], [  0.,  50.], [ 50.,   0.]], dtype=jnp.float32),
+        jnp.array([[600., 500.], [500., 650.]], dtype=jnp.float32)
+    ),
+    (
+        jnp.array([[  0.,   0.], [ 30.,  30.], [-30.,  30.]], dtype=jnp.float32),
+        jnp.array([[550., 400.], [700., 200.]], dtype=jnp.float32)
+    ),
+    (
+        jnp.array([[  0.,   0.], [ 60.,   0.], [ 30.,  60.]], dtype=jnp.float32),
+        jnp.array([[750., 350.], [600., 600.]], dtype=jnp.float32)
+    ),
+]
+
+_DS_ALL = jnp.array([s[0] for s in EVAL_SCENARIOS], dtype=jnp.float32)
+_TS_ALL = jnp.array([s[1] for s in EVAL_SCENARIOS], dtype=jnp.float32)
+
+_SCENARIO_BASE_ANGLES = np.array([
+    _compute_scenario_init_angles(
+        np.array(s[0], dtype=np.float32),
+        np.array(s[1], dtype=np.float32)
+    )
+    for s in EVAL_SCENARIOS
+], dtype=np.float32)
+
+_POP_SIZE_FIXED = 30
+# warmup batches still use all 5 scenarios
+_DS_BATCH_FIXED = jnp.tile(_DS_ALL[:, None, :, :],
+                            (1, _POP_SIZE_FIXED, 1, 1))
+_TS_BATCH_FIXED = jnp.tile(_TS_ALL[:, None, :, :],
+                            (1, _POP_SIZE_FIXED, 1, 1))
+
+_call_counter = 0
+
+# ── adaptive scenario difficulty weights ──────────────────
+# tracks empirical mean intercept time per scenario
+# higher time = harder = sampled more often
+_scenario_fitness_history = np.full(len(EVAL_SCENARIOS), 90.0, dtype=np.float32)
+
+def _compute_scenario_difficulty_weights():
+    # weights ∝ mean intercept time (harder = higher time = more sampling)
+    difficulty = _scenario_fitness_history.copy()
+    # hybrid: 50% empirical difficulty + 50% uniform
+    # normalize to [0,1]
+    d = difficulty - difficulty.min()
+    d = d / (d.max() + 1e-6)
+    
+    # sharpen differences
+    d = d ** 2   # or **3 if you want stronger focus
+    
+    weights = 0.5 * d / (d.sum() + 1e-6)
+    weights += 0.5 * (1.0 / len(d))
+    weights /= weights.sum()
+    return weights
+
+_SCENARIO_DIFFICULTY_WEIGHTS = _compute_scenario_difficulty_weights()
+
+@jax.jit
+def interception_fitness_batch(all_params, key, scenario_idx,
+                               scenario_base_angles=_SCENARIO_BASE_ANGLES):
+    pop_size = all_params.shape[0]
+
+    ds = _DS_ALL[scenario_idx]           # (3, 2)
+    ts = _TS_ALL[scenario_idx]           # (2, 2)
+    base_angles = jnp.array(
+        scenario_base_angles, dtype=jnp.float32
+    )[scenario_idx]                      # (2,)
+
+    # ── add fake scenario + pop dims ────────────────────────
+    ds = ds[None, None, ...]             # (1, 1, 3, 2) → tile to (1, pop, 3, 2)
+    ts = ts[None, None, ...]             # (1, 1, 2, 2) → tile to (1, pop, 2, 2)
+    ds = jnp.tile(ds, (1, pop_size, 1, 1))
+    ts = jnp.tile(ts, (1, pop_size, 1, 1))
+
+    key, k1, k2, k3, k4, k5, k6, k7, k8 = jax.random.split(key, 9)
+    shape3 = (1, pop_size, 2, _MAX_STEPS)
+    shape2 = (1, pop_size, 2)
+
+    noise = jax.random.uniform(k8, (pop_size, 2),
+                               minval=-np.pi/6, maxval=np.pi/6)
+    init_target_angles = (base_angles[None, :] + noise)[None, ...]  # (1, pop, 2)
+
+    ri  = jax.random.uniform(k1, shape3, minval=0.0,  maxval=1.0)
+    rb  = jax.random.uniform(k2, shape3, minval=-1.0, maxval=1.0)
+    rtd = jnp.where(jax.random.uniform(k3, shape3) > 0.5,
+                    jnp.float32(1.0), jnp.float32(-1.0))
+    rtp = jax.random.uniform(k4, shape3, minval=1.5,  maxval=3.0)
+    rie = jax.random.uniform(k5, shape2, minval=8.0,  maxval=15.0)
+    rfh = jax.random.uniform(k6, shape3, minval=0.0,  maxval=2*jnp.pi)
+    rfi = jax.random.uniform(k7, shape3, minval=8.0,  maxval=25.0)
+
+    times = _simulate_batch_scenarios(
+        all_params,
+        ds, ts,
+        ri, rb, rtd, rtp, rie, rfh, rfi, init_target_angles
+    )
+    return times[0]   # (pop,)
+
+_rng_key = jax.random.PRNGKey(SEED)
+
+def _eval_population(pos: jnp.ndarray, scenario_idx: int) -> jnp.ndarray:
+    global _rng_key, _call_counter
+    subkey = jax.random.fold_in(_rng_key, _call_counter)
+    _call_counter += 1
+    result = interception_fitness_batch(pos, subkey, scenario_idx)
+    result.block_until_ready()
+    return result
+
+def _eval_single(params, scenario_idx=0):
+    return float(_eval_population(params[None, :], scenario_idx)[0])
+
+
+def warmup_jax():
+    print("Warming up JAX JIT (3v2)...")
+    pop  = _POP_SIZE_FIXED
+    n_sc = len(EVAL_SCENARIOS)
+    ms   = _MAX_STEPS
+    p    = jnp.tile(PARAM_LOW, (pop, 1))
+
+    # ── old 5-scenario path ────────────────────────────────────
+    dr   = jnp.ones((n_sc, pop, 2, ms), dtype=jnp.float32)
+    die  = jnp.ones((n_sc, pop, 2),     dtype=jnp.float32)
+    _simulate_batch_scenarios(
+        p, _DS_BATCH_FIXED, _TS_BATCH_FIXED,
+        dr, dr, dr, dr, die, dr, dr, die
+    ).block_until_ready()
+
+    # ── new per-scenario path — warm up all scenario indices ───
+    for sc_idx in range(len(EVAL_SCENARIOS)):
+        interception_fitness_batch(
+            p, jax.random.PRNGKey(sc_idx), sc_idx
+        ).block_until_ready()
+
+    print("JAX JIT ready.")
+
+# ============================================================
+# 4. PSO
+# ============================================================
+@dataclass
+class PSOConfig:
+    pop_size:   int   = 30###################################################
+    dim:        int   = PARAM_DIM
+    v_max_frac: float = 0.2
+    low:  jnp.ndarray = field(default_factory=lambda: PARAM_LOW.copy())
+    high: jnp.ndarray = field(default_factory=lambda: PARAM_HIGH.copy())
+
+class PSO:
+    def __init__(self, cfg: PSOConfig, seed: int = 0, scenario_idx: int = 0):
+        self.cfg          = cfg
+        self.scenario_idx = scenario_idx
+        self.rng          = np.random.default_rng(seed)
+        rng_range = np.array(cfg.high - cfg.low, dtype=np.float32)
+        low_np    = np.array(cfg.low,  dtype=np.float32)
+        high_np   = np.array(cfg.high, dtype=np.float32)
+
+        self.pos  = jnp.array(
+            self.rng.uniform(low_np, high_np, (cfg.pop_size, cfg.dim)),
+            dtype=jnp.float32
+        )
+        self.vel  = jnp.array(
+            self.rng.uniform(
+                -rng_range * cfg.v_max_frac,
+                 rng_range * cfg.v_max_frac,
+                (cfg.pop_size, cfg.dim)
+            ),
+            dtype=jnp.float32
+        )
+        self.v_max     = jnp.array(rng_range * cfg.v_max_frac, dtype=jnp.float32)
+        self.fitness   = _eval_population(self.pos, self.scenario_idx)
+        self.pbest_pos = self.pos.copy()
+        self.pbest_fit = self.fitness.copy()
+        bi = int(jnp.argmin(self.fitness))
+        self.gbest_pos    = self.pos[bi].copy()
+        self.gbest_fit    = float(self.fitness[bi])
+        self.best_fitness = self.gbest_fit
+        self.best_params  = self.gbest_pos.copy()
+
+    def step(self, w: float, c1: float, c2: float,
+             n_reinit: int = 0) -> Tuple[float, float]:
+        old_best = self.gbest_fit
+
+        r1 = jnp.array(self.rng.random((self.cfg.pop_size, self.cfg.dim)), dtype=jnp.float32)
+        r2 = jnp.array(self.rng.random((self.cfg.pop_size, self.cfg.dim)), dtype=jnp.float32)
+
+        self.vel = (
+            jnp.float32(w)  * self.vel
+            + jnp.float32(c1) * r1 * (self.pbest_pos - self.pos)
+            + jnp.float32(c2) * r2 * (self.gbest_pos - self.pos)
+        )
+        self.vel = jnp.clip(self.vel, -self.v_max, self.v_max)
+        self.pos = jnp.clip(
+            self.pos + self.vel,
+            jnp.broadcast_to(self.cfg.low,  self.pos.shape),
+            jnp.broadcast_to(self.cfg.high, self.pos.shape)
+        )
+
+        if n_reinit > 0:
+            worst_idx = jnp.argsort(self.pbest_fit)[-n_reinit:]
+            new_pos   = jnp.array(
+                self.rng.uniform(
+                    np.array(self.cfg.low,  dtype=np.float32),
+                    np.array(self.cfg.high, dtype=np.float32),
+                    (n_reinit, self.cfg.dim)
+                ), dtype=jnp.float32
+            )
+            self.pos = self.pos.at[worst_idx].set(new_pos)
+            self.vel = self.vel.at[worst_idx].set(
+                jnp.zeros((n_reinit, self.cfg.dim), dtype=jnp.float32)
+            )
+
+        new_fit        = _eval_population(self.pos, self.scenario_idx)
+        improved       = new_fit < self.pbest_fit
+        self.pbest_pos = jnp.where(improved[:, None], self.pos, self.pbest_pos)
+        self.pbest_fit = jnp.where(improved, new_fit, self.pbest_fit)
+        self.fitness   = new_fit
+
+        bi = int(jnp.argmin(self.pbest_fit))
+        if float(self.pbest_fit[bi]) < self.gbest_fit:
+            self.gbest_fit = float(self.pbest_fit[bi])
+            self.gbest_pos = self.pbest_pos[bi].copy()
+
+        self.best_params  = self.gbest_pos.copy()
+        self.best_fitness = self.gbest_fit
+
+        return self.gbest_fit, float(old_best - self.gbest_fit)
+
+
+from collections import deque
+
+
+# ============================================================
+# 4. GYMNASIUM ENVIRONMENT
+# ============================================================
+W_MIN,  W_MAX  = 0.2, 0.95
+C1_MIN, C1_MAX = 0.0, 3.0
+C2_MIN, C2_MAX = 0.0, 3.0
+NORM = 90.0
+
+def rescale(v, lo, hi):
+    return float(lo + float(jnp.clip(jnp.float32(v), jnp.float32(0.), jnp.float32(1.))) * (hi - lo))
+
+@dataclass
+class EnvConfig:
+    max_generations:     int = 40
+    stagnation_patience: int = 30
+
+class DronePSOEnv(gym.Env):
+    metadata = {"render_modes": []}
+
+    def __init__(self, pso_cfg: PSOConfig,
+                 env_cfg: EnvConfig, seed: int = 0):
+        super().__init__()
+        self.pso_cfg  = pso_cfg
+        self.env_cfg  = env_cfg
+        self.seed_val = seed
+
+            # update observation_space
+        self.observation_space = spaces.Box(
+            low=-np.inf, high=np.inf,
+            shape=(8,), dtype=np.float32
+        )
+        self.action_space = spaces.Box(
+            low=0.0, high=1.0,
+            shape=(3,), dtype=np.float32   # w, c1, c2
+        )
+        self._init()
+
+    def _init(self):
+        weights = _compute_scenario_difficulty_weights()
+        self.current_scenario_idx = int(np.random.choice(
+            len(EVAL_SCENARIOS), p=weights
+        ))
+        self.ds = np.array(_DS_ALL[self.current_scenario_idx], dtype=np.float32)
+        self.ts = np.array(_TS_ALL[self.current_scenario_idx], dtype=np.float32)
+        self.pso              = PSO(self.pso_cfg, seed=self.seed_val,
+                                    scenario_idx=self.current_scenario_idx)
+        self.generation       = 0
+        self.no_improve       = 0
+        self.init_best        = self.pso.gbest_fit
+        self.prev_best        = self.pso.gbest_fit
+        self.intercept_window = []
+        self.recent_improvs   = deque(maxlen=5)
+
+    def _get_obs(self) -> np.ndarray:
+        f      = np.array(self.pso.fitness,   dtype=np.float32)
+        pos_np = np.array(self.pso.pos,       dtype=np.float32)
+        vel_np = np.array(self.pso.vel,       dtype=np.float32)
+        pbest  = np.array(self.pso.pbest_fit, dtype=np.float32)
+        gbest  = np.array(self.pso.gbest_pos, dtype=np.float32)
+        best   = float(self.pso.gbest_fit)
+    
+        # 1) pso_quality
+        pso_quality = float(np.clip(1.0 - (best / NORM), 0.0, 1.0))
+    
+        # 2) velocity_mag
+        vel_norms    = np.linalg.norm(vel_np, axis=1)
+        velocity_mag = float(np.clip(np.mean(vel_norms) / 15.0, 0.0, 1.0))
+    
+        # 3) velocity_alignment
+        to_gbest   = gbest[None, :] - pos_np
+        to_gbest_n = to_gbest / (
+            np.linalg.norm(to_gbest, axis=1, keepdims=True) + 1e-9)
+        vel_n      = vel_np / (
+            np.linalg.norm(vel_np, axis=1, keepdims=True) + 1e-9)
+        velocity_alignment = float(
+            np.mean(np.sum(to_gbest_n * vel_n, axis=1)))
+    
+        # 4) gbest_age
+        gbest_age = float(
+            self.no_improve / self.env_cfg.stagnation_patience)
+    
+        # 5) time_pressure
+        time_pressure = float(
+            (self.env_cfg.max_generations - self.generation) /
+            max(1, self.env_cfg.max_generations)
+        )
+    
+        # 6) swarm_spread_around_gbest
+        swarm_spread = float(
+            np.mean(np.linalg.norm(pos_np - gbest[None,:], axis=1))
+        ) / 100.0
+    
+        # 7) pbest_quality gap
+        pbest_quality = float(
+            (np.mean(pbest) - best) / NORM
+        )
+    
+        # 8) improv_momentum
+        if len(self.recent_improvs) >= 3:
+            recent = list(self.recent_improvs)
+            improv_momentum = float(
+                (recent[-1] - recent[0]) / (len(recent) * NORM)
+            )
+        else:
+            improv_momentum = 0.0
+    
+        return np.array([
+            pso_quality,          # [0,  1]   overall quality
+            velocity_mag,         # [0, ~3]   swarm momentum
+            velocity_alignment,   # [-1, 1]   converging vs diverging
+            gbest_age,            # [0,  1]   stagnation depth
+            time_pressure,        # [0,  1]   urgency
+            swarm_spread,         # [0, ~5]   exploration radius
+            pbest_quality,        # [0, ~1]   population gap from gbest
+            improv_momentum,      # [-1, 1]   accelerating or decelerating
+        ], dtype=np.float32)
+
+    
+
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.seed_val += 1
+        self._init()
+        return self._get_obs(), {}
+
+    def step(self, action):
+        w  = rescale(action[0], W_MIN,  W_MAX)
+        c1 = rescale(action[1], C1_MIN, C1_MAX)
+        c2 = rescale(action[2], C2_MIN, C2_MAX)
+    
+        w_decay = 0.97
+        w = float(np.clip(
+            w * (1.0 - (1.0 - w_decay) * self.generation / self.env_cfg.max_generations),
+            W_MIN, W_MAX
+        ))
+    
+        best, improv = self.pso.step(w, c1, c2)
+        self.recent_improvs.append(improv)
+        self.generation += 1
+        self.no_improve = 0 if improv > 1e-6 else self.no_improve + 1
+        gen_progress = self.generation / self.env_cfg.max_generations
+    
+        pos_np = np.array(self.pso.pos, dtype=np.float32)
+    
+        # ── potential function ────────────────────────────────────
+        def phi(fit, gen):
+            progress = np.clip((NORM - fit) / NORM, 0.0, 1.0) ** 1.5
+            urgency  = 1.0 - gen / max(1, self.env_cfg.max_generations)
+            return 8.0 * progress * (0.5 + 0.5 * urgency)
+    
+        # ── 1) potential-based dense signal ──────────────────────
+        reward = 0.97 * phi(best, self.generation) - phi(self.prev_best, self.generation - 1)
+    
+        # ── 2) diversity-quality balance ─────────────────────────
+        diversity  = float(np.mean(np.std(pos_np, axis=0)))
+        div_norm   = np.clip(diversity / 50.0, 0.0, 1.0)
+        # early gens: explore; late gens: exploit
+        div_bonus  = (1.0 - gen_progress) * div_norm
+        reward    += 0.5 * div_bonus
+    
+        # ── 3) counterfactual improvement signal ─────────────────
+        # reward the agent for doing better than a fixed baseline
+        # (vanilla PSO with w=0.7, c1=c2=1.5 typically yields ~70s)
+        VANILLA_BASELINE = 70.0
+        if self.generation > 1 and improv > 1e-6:
+            advantage = float(np.clip(
+                (VANILLA_BASELINE - best) / NORM, -0.5, 0.5
+            ))
+            reward += 2.0 * advantage
+    
+        # ── 4) velocity reward — improvement rate ─────────────────
+        # rewards fast convergence, not just eventual quality
+        if improv > 1e-6:
+            # scale improvement by how early it happens (early = more valuable)
+            velocity_reward = (improv / NORM) * (1.0 + 2.0 * (1.0 - gen_progress))
+            reward += 3.0 * float(np.clip(velocity_reward, 0.0, 1.0))
+    
+        # ── 5) stagnation penalty (time-scaled) ──────────────────
+        if self.no_improve > 5:
+            stagnation_depth = (self.no_improve - 5) / max(1, self.env_cfg.stagnation_patience)
+            reward -= 0.5 * stagnation_depth * gen_progress
+    
+        # ── 6) regression penalty ────────────────────────────────
+        if best > self.prev_best + 0.1:   # only penalise meaningful regression
+            reward -= 2.0 * (best - self.prev_best) / NORM
+    
+        # ── 7) sparse terminal bonus (high-signal, unambiguous) ──
+        terminated = False
+        truncated  = (
+            self.generation >= self.env_cfg.max_generations or
+            self.no_improve >= self.env_cfg.stagnation_patience
+        )
+    
+        if truncated:
+            # squared to sharply reward very fast solutions
+            terminal_quality = float(np.clip((NORM - best) / NORM, 0.0, 1.0)) ** 2
+            reward += 6.0 * terminal_quality
+    
+            # extra bonus for crossing key thresholds
+            if best < 45.0:
+                reward += 3.0
+            if best < 30.0:
+                reward += 3.0
+    
+            # update scenario difficulty
+            avg_fit = float(np.mean(self.pso.fitness))
+            _scenario_fitness_history[self.current_scenario_idx] = (
+                0.8 * _scenario_fitness_history[self.current_scenario_idx]
+                + 0.2 * avg_fit
+            )
+    
+        reward = float(np.clip(reward, -8.0, 8.0))
+    
+        # ── bookkeeping ───────────────────────────────────────────
+        both_caught = best < 90.0
+        both_fast   = best < 45.0
+        self.intercept_window.append(both_caught)
+        if len(self.intercept_window) > 20:
+            self.intercept_window.pop(0)
+        self.prev_best = best
+    
+        info = {
+            "best":        best,
+            "improvement": improv,
+            "intercepted": both_caught,
+            "fast":        both_fast,
+            "best_params": np.array(self.pso.best_params, dtype=np.float32).copy(),
+            "w":           w,
+            "c1":          c1,
+            "c2":          c2,
+            "w_decay":     w_decay,
+            # expose reward components for debugging
+            "diversity":   diversity,
+            "gen_progress": gen_progress,
+            "no_improve":  self.no_improve,
+        }
+    
+        return self._get_obs(), reward, terminated, truncated, info
+
+
+# ============================================================
+# 5. VISUALISER
+# ============================================================
+def sim_full_visual(params,
+                    drone_starts=None,   # (3, 2)
+                    target_starts=None,  # (2, 2)
+                    rng_seed=0, T=90.0, dt=0.2):
+
+    rng    = np.random.default_rng(rng_seed)
+    params = np.array(params, dtype=np.float32)
+
+    # ── param unpack (PARAM_DIM = 20) ─────────────────────────
+    nav_gain           = float(np.clip(params[0],  1.0,   6.0))
+    eta_scale          = float(np.clip(params[1],  0.2,   1.0))
+    cutoff_weight      = float(np.clip(params[2],  0.0,   1.0))
+    closing_rate_gain  = float(np.clip(params[3],  0.1,   1.0))
+    throttle_far       = float(np.clip(params[4],  0.5,   1.0))
+    throttle_near      = float(np.clip(params[5],  0.7,   1.0))
+    throttle_trans_dist= float(np.clip(params[6],  50.0,  200.0))
+    accel_trigger      = float(np.clip(params[7],  10.0,  80.0))
+    accel_budget       = float(np.clip(params[8],  3.0,   15.0))
+    burst_magnitude    = float(np.clip(params[9],  5.0,   25.0))
+    drone_inertia      = float(np.clip(params[10], 0.5,   0.95))
+    support_radius     = float(np.clip(params[11], 30.0,  150.0))
+    support_threshold  = float(np.clip(params[12], 20.0,  150.0))
+    support_weight     = float(np.clip(params[13], 0.0,   1.0))
+    assign_hysteresis  = float(np.clip(params[14], 10.0,  80.0))
+    role_switch_hyst   = float(np.clip(params[15], 5.0,   50.0))
+    min_drone_sep      = float(np.clip(params[16], 20.0,  100.0))
+    flare_detect_thresh= float(np.clip(params[17], 0.1,   1.5))
+    flare_ignore_time  = float(np.clip(params[18], 0.5,   4.0))
+    flare_reacq_rate   = float(np.clip(params[19], 0.1,   1.0))
+
+    # ── fixed target constants ────────────────────────────────
+    _T_THREAT_R  = float(TARGET_THREAT_RADIUS)    # 100.0
+    _T_BLEND     = float(TARGET_THREAT_BLEND)
+    _T_BURST_THR = float(TARGET_BURST_THRESHOLD)
+    _T_BURST_MAG = float(TARGET_BURST_MAGNITUDE)
+    _T_IN_CRUISE = float(TARGET_INERTIA_CRUISE)
+    _T_IN_EVADE  = float(TARGET_INERTIA_EVADE)
+    _T_CRUIS_THR = float(TARGET_CRUISE_THROTTLE)
+    _T_COORD_SEP = float(TARGET_COORD_SEPARATION)
+
+    # ── physics scalars ───────────────────────────────────────
+    _MS    = float(MAX_SPEED)
+    _MNS   = float(MIN_SPEED)
+    _MTR   = float(MAX_TURN_RATE)
+    _MTR_T = float(MAX_TURN_TARGET)
+    _MS_T  = float(MAX_SPEED_TARGET)
+    _RHO   = float(RHO)
+    _CD0   = float(CD0)
+    _FA    = float(FRONTAL_AREA)
+    _MT    = float(MAX_THRUST)
+    _MT_T  = float(MAX_THRUST_TARGET)
+    _DM    = float(DRONE_MASS)
+    _TM    = float(TARGET_MASS)
+
+    # ── default starts ────────────────────────────────────────
+    if drone_starts is None:
+        drone_starts = np.array([
+            [  0.,   0.],
+            [ 50.,   0.],
+            [ 25.,  50.],
+        ], dtype=np.float32)
+    if target_starts is None:
+        target_starts = np.array([
+            [650., 300.],
+            [550., 500.],
+        ], dtype=np.float32)
+
+    drone_starts  = np.array(drone_starts,  dtype=np.float32)
+    target_starts = np.array(target_starts, dtype=np.float32)
+
+    # ── drone state ───────────────────────────────────────────
+    dpos        = drone_starts.copy()
+    drone_vel   = np.zeros((3, 2), dtype=np.float32)
+    drone_speed = np.full(3, _MNS, dtype=np.float32)
+    drone_angle = np.zeros(3, dtype=np.float32)
+    accel_used  = np.zeros(3, dtype=np.float32)
+
+    # ── target state ──────────────────────────────────────────
+    tpos         = target_starts.copy()
+    target_vel   = np.zeros((2, 2), dtype=np.float32)
+    target_speed = np.full(2, _MNS, dtype=np.float32)
+    target_angle = np.zeros(2, dtype=np.float32)
+    target_alive = np.array([True, True])
+    burst_cd     = np.zeros(2, dtype=np.int32)
+
+    # ── initial drone angles — each aims at nearest target ────
+    for i in range(3):
+        d0 = np.linalg.norm(dpos[i] - tpos[0])
+        d1 = np.linalg.norm(dpos[i] - tpos[1])
+        tgt = 0 if d0 < d1 else 1
+        drone_angle[i] = np.arctan2(tpos[tgt,1]-dpos[i,1],
+                                     tpos[tgt,0]-dpos[i,0])
+        drone_vel[i]   = np.array([np.cos(drone_angle[i]),
+                                    np.sin(drone_angle[i])]) * drone_speed[i]
+
+    # ── initial target angles — toward drone centroid ±30° ───
+    drone_cx = np.mean(dpos[:, 0])
+    drone_cy = np.mean(dpos[:, 1])
+    for j in range(2):
+        base_angle     = np.arctan2(drone_cy - tpos[j,1],
+                                    drone_cx - tpos[j,0])
+        noise          = float(rng.uniform(-np.pi/6, np.pi/6))
+        target_angle[j] = base_angle + noise
+        target_vel[j]   = np.array([np.cos(target_angle[j]),
+                                     np.sin(target_angle[j])]) * target_speed[j]
+
+    # ── per-target evasion state ──────────────────────────────
+    evasion_heading     = target_angle.copy()
+    evasion_timer       = np.zeros(2)
+    evasion_interval    = rng.uniform(8.0, 15.0, 2)
+    evasion_turn_dir    = rng.choice([-1., 1.], 2)
+    evasion_turn_timer  = np.zeros(2)
+    evasion_turn_period = rng.uniform(1.5, 3.0, 2)
+
+    # ── flare state (per target) ──────────────────────────────
+    flare_remaining   = np.array([FLARE_COUNT_MAX, FLARE_COUNT_MAX], dtype=np.int32)
+    flare_active      = np.array([False, False])
+    flare_timer       = np.zeros(2)
+    flare_x           = tpos[:, 0].copy()
+    flare_y           = tpos[:, 1].copy()
+    flare_heading     = np.zeros(2)
+    flare_cd          = np.zeros(2, dtype=np.int32)
+    last_flare_threat = np.zeros(2, dtype=np.float32)   # ← NEW
+
+    # ── per-drone LOS tracking ────────────────────────────────
+    assignment = np.zeros(3, dtype=np.int32)
+    for i in range(3):
+        d0 = np.linalg.norm(dpos[i] - tpos[0])
+        d1 = np.linalg.norm(dpos[i] - tpos[1])
+        assignment[i] = 0 if d0 < d1 else 1
+    los_prev  = np.array([
+        np.arctan2(tpos[assignment[i],1]-dpos[i,1],
+                   tpos[assignment[i],0]-dpos[i,0])
+        for i in range(3)
+    ], dtype=np.float32)
+    dist_prev = np.array([
+        np.linalg.norm(dpos[i] - tpos[assignment[i]])
+        for i in range(3)
+    ], dtype=np.float32)
+
+    # ── per-drone deception state ─────────────────────────────
+    drone_fooled      = np.array([False, False, False])
+    drone_flare_timer = np.zeros(3)
+
+    # ── history buffers ───────────────────────────────────────
+    d_hist      = [[] for _ in range(3)]
+    t_hist      = [[] for _ in range(2)]
+    dist_hist   = [[] for _ in range(3)]
+    role_hist   = []
+    flare_hist  = []
+    assign_hist = []
+    intercept_times = [None, None]
+
+    # ═════════════════════════════════════════════════════════
+    # MAIN LOOP
+    # ═════════════════════════════════════════════════════════
+    for k in range(int(T / dt)):
+        t = k * dt
+
+        # ── distance matrix (3×2) ─────────────────────────────
+        dist_matrix = np.array([
+            [np.linalg.norm(dpos[i] - tpos[j]) for j in range(2)]
+            for i in range(3)
+        ], dtype=np.float32)
+
+        # ── intercept check ───────────────────────────────────
+        for j in range(2):
+            if target_alive[j]:
+                for i in range(3):
+                    if dist_matrix[i, j] <= 1.0:
+                        target_alive[j]    = False
+                        intercept_times[j] = t
+                        break
+
+        if not np.any(target_alive):
+            for i in range(3): d_hist[i].append(dpos[i].copy())
+            for j in range(2): t_hist[j].append(tpos[j].copy())
+            break
+
+        # ── record history ────────────────────────────────────
+        for i in range(3): d_hist[i].append(dpos[i].copy())
+        for j in range(2): t_hist[j].append(tpos[j].copy())
+        for i in range(3):
+            dist_hist[i].append(dist_matrix[i, assignment[i]])
+        flare_hist.append([(flare_x[j], flare_y[j], flare_active[j])
+                           for j in range(2)])
+        assign_hist.append(assignment.copy())
+
+        # ══════════════════════════════════════════════════════
+        # ROLE ASSIGNMENT
+        # ══════════════════════════════════════════════════════
+        def nearest_alive(di):
+            d0 = dist_matrix[di, 0] if target_alive[0] else 1e9
+            d1 = dist_matrix[di, 1] if target_alive[1] else 1e9
+            return 0 if d0 <= d1 else 1
+
+        def apply_hyst(di, raw_new, curr):
+            if not target_alive[curr]:
+                return raw_new
+            if dist_matrix[di, raw_new] < dist_matrix[di, curr] - assign_hysteresis:
+                return raw_new
+            return curr
+
+        cand = np.array([
+            apply_hyst(i, nearest_alive(i), assignment[i])
+            for i in range(3)
+        ], dtype=np.int32)
+
+        def resolve(ai, aj, di, dj):
+            if ai == aj and target_alive[1 - ai]:
+                other = 1 - ai
+                if dist_matrix[di, ai] > dist_matrix[dj, ai]:
+                    return other, aj
+                else:
+                    return ai, other
+            return ai, aj
+
+        cand[0], cand[1] = resolve(cand[0], cand[1], 0, 1)
+        cand[0], cand[2] = resolve(cand[0], cand[2], 0, 2)
+        cand[1], cand[2] = resolve(cand[1], cand[2], 1, 2)
+
+        red = np.zeros(3, dtype=np.int32)
+        for i in range(3):
+            for ii in range(3):
+                if ii != i and dist_matrix[ii, cand[i]] < dist_matrix[i, cand[i]]:
+                    red[i] += 1
+
+        max_red    = int(np.max(red))
+        is_support = np.array([False, False, False])
+        if max_red > 0:
+            for i in range(2, -1, -1):
+                if red[i] == max_red:
+                    is_support[i] = True
+                    break
+
+        if np.any(is_support):
+            sup_i = int(np.argmax(is_support))
+            d_eff_tmp  = np.array([
+                dist_matrix[i, cand[i]] if not is_support[i] else -1.0
+                for i in range(3)
+            ])
+            struggling_tmp = int(np.argmax(d_eff_tmp))
+            help_tgt_tmp   = cand[struggling_tmp]
+            if dist_matrix[sup_i, help_tgt_tmp] > support_radius:
+                is_support[:] = False
+
+        role_hist.append(is_support.copy())
+
+        d_eff      = np.array([
+            dist_matrix[i, cand[i]] if not is_support[i] else -1.0
+            for i in range(3)
+        ])
+        struggling  = int(np.argmax(d_eff))
+        help_tgt    = cand[struggling]
+        support_idx = int(np.argmax(is_support)) if np.any(is_support) else -1
+
+        final_assign = cand.copy()
+        if support_idx >= 0:
+            final_assign[support_idx] = help_tgt
+        assignment = final_assign
+
+        # ══════════════════════════════════════════════════════
+        # TARGET EVASION
+        # ══════════════════════════════════════════════════════
+        threat_matrix = np.maximum(0.0,
+            1.0 - dist_matrix / _T_THREAT_R)
+        drone_threat  = np.max(threat_matrix, axis=0)   # (2,)
+
+        sep  = tpos[0] - tpos[1]
+        sepn = np.linalg.norm(sep) + 1e-9
+        sep_dir = np.array([sep/sepn, -sep/sepn])
+
+        for j in range(2):
+            if not target_alive[j]:
+                continue
+
+            evasion_timer[j]      += dt
+            evasion_turn_timer[j] += dt
+
+            if evasion_turn_timer[j] >= evasion_turn_period[j]:
+                evasion_turn_timer[j]  = 0.0
+                evasion_turn_period[j] = float(rng.uniform(1.5, 3.0))
+                evasion_turn_dir[j]    = float(rng.choice([-1., 1.]))
+
+            th_j   = threat_matrix[:, j]
+            th_sum = np.sum(th_j) + 1e-9
+            cx = np.sum(th_j * dpos[:, 0]) / th_sum
+            cy = np.sum(th_j * dpos[:, 1]) / th_sum
+            away = tpos[j] - np.array([cx, cy])
+            away = away / (np.linalg.norm(away) + 1e-9)
+
+            perp      = np.array([-away[1], away[0]]) * evasion_turn_dir[j]
+            blend     = _T_BLEND * drone_threat[j]
+            td_threat = away * (1.0 - drone_threat[j]) + perp * blend
+            td_threat = td_threat / (np.linalg.norm(td_threat) + 1e-9)
+
+            should_update = (
+                evasion_timer[j] >= evasion_interval[j]
+                and (drone_threat[j] > 0.25 or evasion_timer[j] > 10.0)
+            )
+            if should_update:
+                evasion_timer[j]    = 0.0
+                if drone_threat[j] > 0.25:
+                    evasion_interval[j] = float(rng.uniform(0.5, 1.5))
+                else:
+                    evasion_interval[j] = float(rng.uniform(8.0, 15.0))
+                base_flee           = float(np.arctan2(away[1], away[0]))
+                bias_scale          = 0.1 + drone_threat[j] * 0.7
+                bias                = float(rng.uniform(-1.0, 1.0)) * bias_scale * np.pi
+                evasion_heading[j]  = base_flee + bias
+
+            td_flee = np.array([np.cos(evasion_heading[j]),
+                                 np.sin(evasion_heading[j])])
+            td_flee = (td_flee * (1.0 - _T_COORD_SEP)
+                       + sep_dir[j] * _T_COORD_SEP)
+            td_flee = td_flee / (np.linalg.norm(td_flee) + 1e-9)
+
+            # ← updated evade blend: 0.1/0.2 instead of 0.25/0.25
+            evade_blend = float(np.clip(
+                (drone_threat[j] - 0.1) / 0.2, 0.0, 1.0))
+            td = td_flee * (1.0 - evade_blend) + td_threat * evade_blend
+            td = td / (np.linalg.norm(td) + 1e-9)
+
+            target_inertia = (_T_IN_CRUISE * (1.0 - drone_threat[j])
+                              + _T_IN_EVADE * drone_threat[j])
+
+            mtt   = np.clip(_MTR_T * (_MNS / (target_speed[j]+1e-9)),
+                            0.5, _MTR_T) * dt
+            des_a  = float(np.arctan2(td[1], td[0]))
+            diff_a = float(np.clip(
+                angle_diff(des_a, target_angle[j]), -mtt, mtt))
+            target_angle[j] += diff_a
+            tdir = np.array([np.cos(target_angle[j]),
+                              np.sin(target_angle[j])])
+
+            target_throttle = _T_CRUIS_THR + (1.0 - _T_CRUIS_THR) * drone_threat[j]
+
+            turn_load = abs(diff_a) / (np.pi + 1e-9)
+            drag_t    = 0.5*_RHO*_CD0*_FA*target_speed[j]**2*(1.0+2.5*turn_load)
+            accel_t   = max(-8.0, (_MT_T * target_throttle - drag_t) / _TM)
+
+            burst_cd[j] = max(0, burst_cd[j] - 1)
+            if (float(np.min(dist_matrix[:, j])) < _T_BURST_THR
+                    and burst_cd[j] == 0):
+                accel_t    += _T_BURST_MAG
+                burst_cd[j] = 15
+
+            target_speed[j] = float(np.clip(
+                target_speed[j] + accel_t*dt, _MNS, _MS_T))
+            tv_des        = tdir * target_speed[j]
+            target_vel[j] = (target_vel[j] * target_inertia
+                             + tv_des * (1.0 - target_inertia)).astype(np.float32)
+            target_speed[j] = float(np.clip(
+                np.linalg.norm(target_vel[j]), _MNS, _MS_T))
+            target_angle[j] = float(np.arctan2(
+                target_vel[j,1], target_vel[j,0]))
+            tpos[j] += target_vel[j] * dt
+
+        # ══════════════════════════════════════════════════════
+        # FLARE LOGIC (combine A+C)
+        # ══════════════════════════════════════════════════════
+        for j in range(2):
+            flare_cd[j] = max(0, flare_cd[j] - 1)
+            can_flare   = (flare_remaining[j] > 0
+                           and flare_cd[j] == 0
+                           and not flare_active[j]
+                           and target_alive[j])
+            # ← threshold 0.3 + pulse: only deploy if threat rose by 0.2
+            should_deploy = (can_flare
+                             and drone_threat[j] > 0.3
+                             and drone_threat[j] > last_flare_threat[j] + 0.2)
+            if should_deploy:
+                fh                    = float(rng.uniform(0.0, 2*np.pi))
+                flare_x[j]            = tpos[j, 0] + np.cos(fh) * 20.0
+                flare_y[j]            = tpos[j, 1] + np.sin(fh) * 20.0
+                flare_heading[j]      = fh
+                flare_active[j]       = True
+                flare_timer[j]        = 0.0
+                flare_remaining[j]   -= 1
+                flare_cd[j]           = 25                        # ← was 60
+                last_flare_threat[j]  = drone_threat[j]          # ← pulse update
+
+            if flare_active[j]:
+                flare_x[j]    += np.cos(flare_heading[j]) * float(FLARE_DRIFT_SPEED) * dt
+                flare_y[j]    += np.sin(flare_heading[j]) * float(FLARE_DRIFT_SPEED) * dt
+                flare_timer[j] += dt
+                if flare_timer[j] > flare_ignore_time:
+                    flare_active[j] = False
+
+        # ══════════════════════════════════════════════════════
+        # DRONE GUIDANCE
+        # ══════════════════════════════════════════════════════
+        for i in range(3):
+            tgt_i = assignment[i]
+            if not target_alive[tgt_i]:
+                for j in range(2):
+                    if target_alive[j]:
+                        tgt_i = j
+                        break
+
+            los_real  = float(np.arctan2(
+                tpos[tgt_i,1]-dpos[i,1], tpos[tgt_i,0]-dpos[i,0]))
+            los_ghost = float(np.arctan2(
+                flare_y[tgt_i]-dpos[i,1], flare_x[tgt_i]-dpos[i,0]))
+            los_jump  = abs(angle_diff(los_ghost, los_real))
+
+            if (flare_active[tgt_i]
+                    and los_jump < flare_detect_thresh
+                    and not drone_fooled[i]):
+                drone_fooled[i]      = True
+                drone_flare_timer[i] = 0.0
+
+            drone_flare_timer[i] += dt
+            if drone_flare_timer[i] > flare_ignore_time:
+                drone_fooled[i] = False
+
+            reacq  = (0.0 if drone_fooled[i] else
+                      min(drone_flare_timer[i] * flare_reacq_rate, 1.0))
+            aim_tx = reacq*tpos[tgt_i,0] + (1.0-reacq)*flare_x[tgt_i]
+            aim_ty = reacq*tpos[tgt_i,1] + (1.0-reacq)*flare_y[tgt_i]
+
+            tv_n   = np.linalg.norm(target_vel[tgt_i]) + 1e-9
+            tv_dir = target_vel[tgt_i] / tv_n
+            block_x = aim_tx + tv_dir[0] * support_threshold
+            block_y = aim_ty + tv_dir[1] * support_threshold
+
+            if is_support[i]:
+                final_aim = np.array([
+                    (1.0-support_weight)*aim_tx + support_weight*block_x,
+                    (1.0-support_weight)*aim_ty + support_weight*block_y,
+                ], dtype=np.float32)
+            else:
+                final_aim = np.array([aim_tx, aim_ty], dtype=np.float32)
+
+            rx_i   = tpos[tgt_i, 0] - dpos[i, 0]
+            ry_i   = tpos[tgt_i, 1] - dpos[i, 1]
+            dist_i = float(np.linalg.norm([rx_i, ry_i]))
+
+            los_i          = float(np.arctan2(ry_i, rx_i))
+            los_rate_i     = angle_diff(los_i, los_prev[i]) / (dt + 1e-9)
+            closing_rate_i = (dist_prev[i] - dist_i) / (dt + 1e-9)
+            los_prev[i]    = los_i
+            dist_prev[i]   = dist_i
+
+            eta_i = dist_i / (drone_speed[i] + 1e-9)
+            ipx   = final_aim[0] + target_vel[tgt_i,0]*eta_i*eta_scale
+            ipy   = final_aim[1] + target_vel[tgt_i,1]*eta_i*eta_scale
+            tv_cn = np.linalg.norm(target_vel[tgt_i]) + 1e-9
+            pcx   = final_aim[0] + (target_vel[tgt_i,0]/tv_cn)*cutoff_weight*80.0
+            pcy   = final_aim[1] + (target_vel[tgt_i,1]/tv_cn)*cutoff_weight*80.0
+            aim_x = (1.0-cutoff_weight)*ipx + cutoff_weight*pcx
+            aim_y = (1.0-cutoff_weight)*ipy + cutoff_weight*pcy
+
+            des = np.array([aim_x-dpos[i,0], aim_y-dpos[i,1]], dtype=np.float32)
+            des = des / (np.linalg.norm(des) + 1e-9)
+
+            pn_turn = nav_gain * los_rate_i
+            bd      = angle_diff(float(np.arctan2(des[1], des[0])),
+                                 drone_angle[i])
+            mtd     = np.clip(_MTR*(_MNS/(drone_speed[i]+1e-9)),
+                              0.5, _MTR) * dt
+            drone_angle[i] += float(np.clip(bd + pn_turn*dt, -mtd, mtd))
+            dhv = np.array([np.cos(drone_angle[i]), np.sin(drone_angle[i])])
+
+            dist_blend         = float(np.clip(
+                (throttle_trans_dist - dist_i) / (throttle_trans_dist + 1e-9),
+                0.0, 1.0))
+            effective_throttle = (throttle_far * (1.0 - dist_blend)
+                                  + throttle_near * dist_blend)
+
+            turn_load = abs(bd) / (np.pi + 1e-9)
+            drag_d    = 0.5*_RHO*_CD0*_FA*drone_speed[i]**2*(1.0+2.5*turn_load)
+            accel_d   = (_MT * effective_throttle - drag_d) / _DM
+            accel_d  += float(np.clip(-closing_rate_gain*closing_rate_i, 0.0, 8.0))
+            accel_d   = max(-8.0, accel_d)
+
+            away_n  = dist_i + 1e-9
+            align_i = float(np.dot(dhv, [rx_i/away_n, ry_i/away_n]))
+            accel_d *= 0.8 if align_i > 0.95 else 1.2
+
+            if (dist_i <= accel_trigger
+                    and accel_used[i] < accel_budget
+                    and align_i > 0.6):
+                accel_d      += burst_magnitude
+                accel_used[i] += dt
+
+            drone_speed[i] = float(np.clip(
+                drone_speed[i]+accel_d*dt, _MNS, _MS*1.25))
+            dv_des       = dhv * drone_speed[i]
+            drone_vel[i] = (drone_vel[i]*drone_inertia
+                            + dv_des*(1.0-drone_inertia)).astype(np.float32)
+            drone_speed[i] = float(np.clip(
+                np.linalg.norm(drone_vel[i]), _MNS, _MS*1.25))
+            drone_angle[i] = float(np.arctan2(
+                drone_vel[i,1], drone_vel[i,0]))
+            dpos[i] += drone_vel[i] * dt
+
+    # ── package results ───────────────────────────────────────
+    return {
+        "drones":          [np.array(d_hist[i],    dtype=np.float32) for i in range(3)],
+        "targets":         [np.array(t_hist[j],    dtype=np.float32) for j in range(2)],
+        "dist_hist":       [np.array(dist_hist[i], dtype=np.float32) for i in range(3)],
+        "intercept_times": intercept_times,
+        "intercepted":     [t is not None for t in intercept_times],
+        "flare_hist":      flare_hist,
+        "role_hist":       role_hist,
+        "assign_hist":     assign_hist,
+        "flare_remaining": flare_remaining.copy(),
+    }
+
+# ============================================================
+# 6. ANIMATION
+# ============================================================
+def animate_trajectory(out, title="3v2 Pursuit-Evasion", save_path=None, dt=0.2):
+    from matplotlib.animation import FuncAnimation, PillowWriter
+    from matplotlib.patches import Circle
+    from matplotlib.lines import Line2D
+
+    drones  = [np.array(d, dtype=np.float32) for d in out["drones"]]   # list of (T,2)
+    targets = [np.array(t, dtype=np.float32) for t in out["targets"]]  # list of (T,2)
+    dist_hist   = [np.array(d, dtype=np.float32) for d in out["dist_hist"]]
+    flare_hist  = out["flare_hist"]    # list of [(fx,fy,active), (fx,fy,active)]
+    role_hist   = out["role_hist"]     # list of (3,) bool — is_support per step
+    assign_hist = out["assign_hist"]   # list of (3,) int
+    intercept_times = out["intercept_times"]
+
+    n = min(len(drones[0]), len(targets[0]))
+    tax = np.arange(n, dtype=np.float32) * dt
+
+    # ── colour scheme ─────────────────────────────────────────
+    DRONE_COLORS  = ["#2196F3", "#4CAF50", "#FF9800"]   # blue, green, orange
+    DRONE_NAMES   = ["Drone 0", "Drone 1", "Drone 2"]
+    TARGET_COLORS = ["#E91E63", "#9C27B0"]              # pink, purple
+    TARGET_NAMES  = ["Target 0", "Target 1"]
+    SUPPORT_RING  = "#FFD700"   # gold ring = support role
+
+    # ── figure: 3 panels ──────────────────────────────────────
+    # left: 2D trajectory  |  top-right: distances  |  bot-right: role timeline
+    fig = plt.figure(figsize=(18, 9))
+    gs  = fig.add_gridspec(2, 2, width_ratios=[1.3, 1.0],
+                           hspace=0.35, wspace=0.3)
+    ax_traj = fig.add_subplot(gs[:, 0])   # full left column
+    ax_dist = fig.add_subplot(gs[0, 1])   # top right
+    ax_role = fig.add_subplot(gs[1, 1])   # bottom right
+
+    # ── trajectory panel bounds ───────────────────────────────
+    all_x = np.concatenate([d[:, 0] for d in drones]
+                          + [t[:, 0] for t in targets])
+    all_y = np.concatenate([d[:, 1] for d in drones]
+                          + [t[:, 1] for t in targets])
+    pad = 20.0
+    ax_traj.set_xlim(float(all_x.min())-pad, float(all_x.max())+pad)
+    ax_traj.set_ylim(float(all_y.min())-pad, float(all_y.max())+pad)
+    ax_traj.set_aspect("equal")
+    ax_traj.grid(True, alpha=0.25)
+    ax_traj.set_title(title, fontsize=11)
+
+    # start markers
+    for i in range(3):
+        ax_traj.scatter(*drones[i][0], marker="o", s=90,
+                        color=DRONE_COLORS[i], zorder=5)
+    for j in range(2):
+        ax_traj.scatter(*targets[j][0], marker="x", s=110,
+                        color=TARGET_COLORS[j], zorder=5, linewidths=2)
+
+    # legend
+    legend_elems = (
+        [Line2D([0],[0], color=DRONE_COLORS[i],  lw=2, label=DRONE_NAMES[i])
+         for i in range(3)]
+      + [Line2D([0],[0], color=TARGET_COLORS[j], lw=2, ls="--", label=TARGET_NAMES[j])
+         for j in range(2)]
+      + [Line2D([0],[0], color=SUPPORT_RING, lw=2, ls="-",
+                marker="o", markersize=8, label="Support role"),
+         Line2D([0],[0], color="yellow", marker="*", markersize=10,
+                ls="None", markeredgecolor="red", label="Flare/Decoy")]
+    )
+    ax_traj.legend(handles=legend_elems, fontsize=7,
+                   loc="lower right", ncol=2)
+
+    # ── animated trajectory artists ───────────────────────────
+    drone_trails = [ax_traj.plot([], [], color=DRONE_COLORS[i],
+                                  lw=1.5, alpha=0.45)[0] for i in range(3)]
+    target_trails= [ax_traj.plot([], [], color=TARGET_COLORS[j],
+                                  lw=1.5, alpha=0.45, ls="--")[0] for j in range(2)]
+
+    drone_dots   = [ax_traj.plot([], [], "o", color=DRONE_COLORS[i],
+                                  ms=11, zorder=7)[0] for i in range(3)]
+    target_dots  = [ax_traj.plot([], [], "s", color=TARGET_COLORS[j],
+                                  ms=11, zorder=7)[0] for j in range(2)]
+
+    drone_heads  = [ax_traj.plot([], [], color=DRONE_COLORS[i],
+                                  lw=2.5, zorder=8)[0] for i in range(3)]
+    target_heads = [ax_traj.plot([], [], color=TARGET_COLORS[j],
+                                  lw=2.5, zorder=8)[0] for j in range(2)]
+
+    # intercept radius circles (one per drone)
+    ir_circles = [Circle((0, 0), 1.0, color=DRONE_COLORS[i],
+                          alpha=0.15, zorder=4)
+                  for i in range(3)]
+    for c in ir_circles:
+        ax_traj.add_patch(c)
+
+    # support role indicator rings (gold ring around support drone dot)
+    support_rings = [Circle((0, 0), 7.0, fill=False,
+                             edgecolor=SUPPORT_RING, lw=2.5, zorder=9)
+                     for i in range(3)]
+    for r in support_rings:
+        r.set_visible(False)
+        ax_traj.add_patch(r)
+
+    # flare dots (one per target)
+    flare_dots = [ax_traj.plot([], [], "*", color="yellow", ms=14,
+                                zorder=10, markeredgecolor="red",
+                                markeredgewidth=0.8)[0]
+                  for j in range(2)]
+
+    # intercept X markers (shown when target caught)
+    caught_markers = [ax_traj.plot([], [], "X", color=TARGET_COLORS[j],
+                                    ms=18, zorder=11,
+                                    markeredgecolor="white",
+                                    markeredgewidth=1.5)[0]
+                      for j in range(2)]
+
+    # assignment lines (dashed, drone → its assigned target)
+    assign_lines = [ax_traj.plot([], [], ls=":", lw=0.8,
+                                  color=DRONE_COLORS[i], alpha=0.4)[0]
+                    for i in range(3)]
+
+    time_text   = ax_traj.text(0.02, 0.98, "", transform=ax_traj.transAxes,
+                                fontsize=10, va="top",
+                                bbox=dict(boxstyle="round",
+                                          facecolor="white", alpha=0.85))
+    status_text = ax_traj.text(0.02, 0.88, "", transform=ax_traj.transAxes,
+                                fontsize=8.5, va="top",
+                                bbox=dict(boxstyle="round",
+                                          facecolor="wheat", alpha=0.85))
+
+    # ── distance panel ────────────────────────────────────────
+    ax_dist.set_xlim(0, float(tax[-1]) + 1.0)
+    max_d = max(float(d.max()) for d in dist_hist) + 10
+    ax_dist.set_ylim(0, max_d)
+    ax_dist.axhline(1.0, ls="--", color="red", alpha=0.6, lw=1.2,
+                    label="Intercept radius")
+    ax_dist.fill_between(tax, 0, 1.0, alpha=0.07, color="red")
+    ax_dist.set_xlabel("Time (s)", fontsize=8)
+    ax_dist.set_ylabel("Distance to assigned target (m)", fontsize=8)
+    ax_dist.set_title("Drone–Target Distances", fontsize=9)
+    ax_dist.grid(True, alpha=0.25)
+    ax_dist.tick_params(labelsize=7)
+    for j in range(2):
+        if intercept_times[j] is not None:
+            ax_dist.axvline(intercept_times[j], color=TARGET_COLORS[j],
+                            ls="-.", lw=1.2, alpha=0.7,
+                            label=f"T{j} caught @{intercept_times[j]:.1f}s")
+    dist_lines = [ax_dist.plot([], [], color=DRONE_COLORS[i],
+                                lw=1.8, label=DRONE_NAMES[i])[0]
+                  for i in range(3)]
+    dist_marker = ax_dist.axvline(0, color="gray", ls=":", alpha=0.6, lw=1)
+    ax_dist.legend(fontsize=7, loc="upper right")
+
+    # ── role timeline panel ───────────────────────────────────
+    # show which drone is support at each step as a horizontal bar
+    ax_role.set_xlim(0, float(tax[-1]) + 1.0)
+    ax_role.set_ylim(-0.5, 2.5)
+    ax_role.set_yticks([0, 1, 2])
+    ax_role.set_yticklabels(["D0", "D1", "D2"], fontsize=8)
+    ax_role.set_xlabel("Time (s)", fontsize=8)
+    ax_role.set_title("Support Role Over Time\n(coloured = support)", fontsize=9)
+    ax_role.grid(True, alpha=0.2, axis="x")
+    ax_role.tick_params(labelsize=7)
+
+    # pre-compute role arrays for static background
+    role_arrays = np.zeros((3, len(role_hist)), dtype=np.float32)
+    for step, roles in enumerate(role_hist):
+        for i in range(3):
+            role_arrays[i, step] = 1.0 if roles[i] else 0.0
+
+    # draw static coloured segments for each drone's support intervals
+    for i in range(3):
+        # find contiguous support intervals
+        in_support = False
+        seg_start  = 0
+        for step in range(len(role_hist)):
+            currently_support = bool(role_hist[step][i])
+            if currently_support and not in_support:
+                seg_start  = step
+                in_support = True
+            elif not currently_support and in_support:
+                ax_role.barh(i, tax[step]-tax[seg_start],
+                             left=tax[seg_start], height=0.6,
+                             color=DRONE_COLORS[i], alpha=0.6)
+                in_support = False
+        if in_support:
+            ax_role.barh(i, tax[-1]-tax[seg_start],
+                         left=tax[seg_start], height=0.6,
+                         color=DRONE_COLORS[i], alpha=0.6)
+
+    role_marker = ax_role.axvline(0, color="gray", ls=":", alpha=0.6, lw=1)
+
+    plt.tight_layout()
+
+    # ── init ──────────────────────────────────────────────────
+    def init():
+        for i in range(3):
+            drone_trails[i].set_data([], [])
+            drone_dots[i].set_data([], [])
+            drone_heads[i].set_data([], [])
+            dist_lines[i].set_data([], [])
+            assign_lines[i].set_data([], [])
+            support_rings[i].set_visible(False)
+            ir_circles[i].center = (float(drones[i][0, 0]),
+                                     float(drones[i][0, 1]))
+        for j in range(2):
+            target_trails[j].set_data([], [])
+            target_dots[j].set_data([], [])
+            target_heads[j].set_data([], [])
+            flare_dots[j].set_data([], [])
+            caught_markers[j].set_data([], [])
+        time_text.set_text("")
+        status_text.set_text("")
+        return (drone_trails + target_trails + drone_dots + target_dots
+                + drone_heads + target_heads + dist_lines + assign_lines
+                + flare_dots + caught_markers
+                + [time_text, status_text, dist_marker, role_marker]
+                + ir_circles + support_rings)
+
+    # ── update ────────────────────────────────────────────────
+    def update(frame):
+        f = min(frame, n - 1)
+
+        # trails
+        for i in range(3):
+            drone_trails[i].set_data(drones[i][:f+1, 0],
+                                      drones[i][:f+1, 1])
+        for j in range(2):
+            target_trails[j].set_data(targets[j][:f+1, 0],
+                                       targets[j][:f+1, 1])
+
+        # dots + intercept radius circles
+        for i in range(3):
+            drone_dots[i].set_data([drones[i][f, 0]],
+                                    [drones[i][f, 1]])
+            ir_circles[i].center = (float(drones[i][f, 0]),
+                                     float(drones[i][f, 1]))
+        for j in range(2):
+            alive_j = (intercept_times[j] is None
+                       or f * dt < intercept_times[j])
+            if alive_j:
+                target_dots[j].set_data([targets[j][f, 0]],
+                                         [targets[j][f, 1]])
+            else:
+                target_dots[j].set_data([], [])
+                # show caught marker at final position
+                caught_markers[j].set_data([targets[j][f, 0]],
+                                            [targets[j][f, 1]])
+
+        # heading arrows
+        arrow_len = 9.0
+        if f < n - 1:
+            for i in range(3):
+                d_dir = drones[i][f+1] - drones[i][f]
+                n_d   = np.linalg.norm(d_dir) + 1e-9
+                d_dir = d_dir / n_d * arrow_len
+                drone_heads[i].set_data(
+                    [drones[i][f,0], drones[i][f,0]+d_dir[0]],
+                    [drones[i][f,1], drones[i][f,1]+d_dir[1]]
+                )
+            for j in range(2):
+                t_dir = targets[j][f+1] - targets[j][f]
+                n_t   = np.linalg.norm(t_dir) + 1e-9
+                t_dir = t_dir / n_t * arrow_len
+                target_heads[j].set_data(
+                    [targets[j][f,0], targets[j][f,0]+t_dir[0]],
+                    [targets[j][f,1], targets[j][f,1]+t_dir[1]]
+                )
+
+        # support role rings + assignment lines
+        if f < len(role_hist):
+            roles   = role_hist[f]
+            assigns = assign_hist[f]
+            for i in range(3):
+                is_sup = bool(roles[i])
+                support_rings[i].set_visible(is_sup)
+                if is_sup:
+                    support_rings[i].center = (float(drones[i][f,0]),
+                                               float(drones[i][f,1]))
+                # dashed line from drone to its assigned target
+                tgt_i = int(assigns[i])
+                if tgt_i < 2 and f < len(targets[tgt_i]):
+                    assign_lines[i].set_data(
+                        [drones[i][f,0], targets[tgt_i][f,0]],
+                        [drones[i][f,1], targets[tgt_i][f,1]]
+                    )
+
+        # flares
+        if f < len(flare_hist):
+            for j in range(2):
+                fx, fy, fa = flare_hist[f][j]
+                if fa:
+                    flare_dots[j].set_data([fx], [fy])
+                else:
+                    flare_dots[j].set_data([], [])
+
+        # distance panel
+        for i in range(3):
+            end = min(f+1, len(dist_hist[i]))
+            dist_lines[i].set_data(tax[:end], dist_hist[i][:end])
+        t_now = f * dt
+        dist_marker.set_xdata([t_now, t_now])
+        role_marker.set_xdata([t_now, t_now])
+
+        # text
+        time_text.set_text(f"t = {t_now:.1f}s")
+
+        status_lines = []
+        for j in range(2):
+            caught = (intercept_times[j] is not None
+                      and t_now >= intercept_times[j] - dt*0.5)
+            if caught:
+                status_lines.append(
+                    f"✓ T{j} caught @ {intercept_times[j]:.1f}s")
+            else:
+                min_d = min(float(np.linalg.norm(
+                    drones[i][f] - targets[j][min(f, len(targets[j])-1)]))
+                    for i in range(3))
+                status_lines.append(f"T{j} min-dist: {min_d:.1f}m")
+
+        if f < len(role_hist):
+            sup_idx = [i for i in range(3) if role_hist[f][i]]
+            role_str = f"Support: D{sup_idx[0]}" if sup_idx else "All pursuing"
+            status_lines.append(role_str)
+
+        status_text.set_text("\n".join(status_lines))
+
+        return (drone_trails + target_trails + drone_dots + target_dots
+                + drone_heads + target_heads + dist_lines + assign_lines
+                + flare_dots + caught_markers
+                + [time_text, status_text, dist_marker, role_marker]
+                + ir_circles + support_rings)
+
+    frames = range(0, n, 2)
+    anim   = FuncAnimation(fig, update, frames=frames,
+                           init_func=init, blit=False,
+                           interval=55, repeat=False)
+
+    if save_path:
+        print(f"Saving → {save_path}")
+        anim.save(save_path, writer=PillowWriter(fps=20))
+        print("Saved.")
+    plt.show()
+    return anim
+
+# ============================================================
+# Reward Callback
+# ============================================================
+from stable_baselines3.common.callbacks import BaseCallback
+
+class WeightNormCallback(BaseCallback):
+    def __init__(self, check_every=1024, verbose=1):
+        super().__init__(verbose)
+        self.check_every = check_every
+
+    def _on_step(self):
+        if self.num_timesteps % self.check_every == 0:
+            norms = {}
+            for name, p in self.model.policy.named_parameters():
+                if "weight" in name:
+                    norms[name] = float(p.data.norm().item())
+
+            max_norm = max(norms.values())
+            status   = "✓" if max_norm < 5.0 else "⚠" if max_norm < 10.0 else "✗"
+            if self.verbose >= 1:
+                print(f"  [weights] step={self.num_timesteps}  "
+                      f"max_norm={max_norm:.2f} {status}  "
+                      f"worst={max(norms, key=norms.get)}")
+        return True
+
+from stable_baselines3.common.callbacks import BaseCallback
+
+class TrainingCallback(BaseCallback):
+    def __init__(self, out_dir: str, verbose=1):
+        super().__init__(verbose)
+        self.out_dir = out_dir
+        self.ep_rewards        = []
+        self.ep_both_caught    = []
+        self.ep_fast           = []
+        self.ep_best_fitness   = []
+        self.current_ep_reward = 0.0
+        self.total_episodes    = 0
+
+        self.both_caught_window = []
+        self.fast_window        = []
+        self.fitness_window     = []
+
+    def _on_step(self) -> bool:
+        self.current_ep_reward += self.locals["rewards"][0]
+
+        if self.locals["dones"][0]:
+            info = self.locals["infos"][0]
+
+            best        = float(info.get("best",       90.0))
+            both_caught = bool(info.get("intercepted", False))
+            fast        = bool(info.get("fast",        False))
+
+            self.ep_rewards.append(self.current_ep_reward)
+            self.ep_both_caught.append(both_caught)
+            self.ep_fast.append(fast)
+            self.ep_best_fitness.append(best)
+            self.total_episodes   += 1
+            self.current_ep_reward = 0.0
+
+            self.both_caught_window.append(both_caught)
+            self.fast_window.append(fast)
+            self.fitness_window.append(best)
+            if len(self.both_caught_window) > 20:
+                self.both_caught_window.pop(0)
+                self.fast_window.pop(0)
+                self.fitness_window.pop(0)
+
+            w          = len(self.both_caught_window)
+            caught_pct = 100.0 * sum(self.both_caught_window) / max(1, w)
+            fast_pct   = 100.0 * sum(self.fast_window)        / max(1, w)
+            avg_fit    = float(np.mean(self.fitness_window))
+
+            if self.verbose >= 1:
+                print(
+                    f"  [ep {self.total_episodes:4d}]"
+                    f"  steps={self.num_timesteps:6d}"
+                    f"  reward={self.ep_rewards[-1]:+7.3f}"
+                    f"  mean_t={best:5.2f}s"
+                    f"  caught={both_caught}"
+                    f"  fast={fast}"
+                    f"  caught%={caught_pct:5.1f}%"
+                    f"  fast%={fast_pct:5.1f}%"
+                    f"  avg_fit={avg_fit:5.2f}s"
+                    f"  (last {w})"
+                )
+        return True
+
+    def _on_training_end(self):
+        if len(self.ep_rewards) == 0:
+            return
+
+        n  = self.total_episodes
+        r  = np.array(self.ep_rewards,      dtype=np.float32)
+        f  = np.array(self.ep_best_fitness, dtype=np.float32)
+        bc = self.ep_both_caught
+        fk = self.ep_fast
+
+        print("\n─── Training Summary (3v2) ─────────────────────────────────")
+        print(f"  Total episodes          : {n}")
+        print(f"  Avg reward              : {float(np.mean(r)):+.3f}")
+        print(f"  Best reward             : {float(np.max(r)):+.3f}")
+        print(f"  Avg mean intercept time : {float(np.mean(f)):.2f}s")
+        print(f"  Best mean intercept time: {float(np.min(f)):.2f}s")
+        print(f"  Both caught (any speed) : {sum(bc)}/{n}"
+              f"  ({100.0*sum(bc)/max(1,n):.1f}%)")
+        print(f"  Both caught fast (<45s) : {sum(fk)}/{n}"
+              f"  ({100.0*sum(fk)/max(1,n):.1f}%)")
+        print(f"  Last-20 caught %        : "
+              f"{100.0*sum(self.both_caught_window)/max(1,len(self.both_caught_window)):.1f}%")
+        print(f"  Last-20 fast %          : "
+              f"{100.0*sum(self.fast_window)/max(1,len(self.fast_window)):.1f}%")
+        print(f"  Last-20 avg fitness     : "
+              f"{float(np.mean(self.fitness_window)):.2f}s")
+        print("────────────────────────────────────────────────────────────")
+
+        self.plot_training(n, r, f, bc, fk)
+
+    def plot_training(self, n, r, f, bc, fk):
+        episodes = np.arange(1, n + 1)
+
+        W = 20
+
+        def rolling(arr):
+            return np.array([
+                np.mean(arr[max(0, i-W):i+1])
+                for i in range(len(arr))
+            ], dtype=np.float32)
+
+        r_roll = rolling(r)
+        f_roll = rolling(f)
+
+        # =========================================================
+        # GRAPH 1 — Episode Reward
+        # =========================================================
+        plt.figure(figsize=(10, 6))
+    
+        plt.plot(
+            episodes, r,
+            color="steelblue",
+            alpha=0.25,
+            lw=0.8
+        )
+    
+        plt.plot(
+            episodes, r_roll,
+            color="steelblue",
+            lw=2.0,
+            label=f"Rolling mean (W={W})"
+        )
+    
+        plt.axhline(
+            float(np.mean(r)),
+            color="red",
+            ls="--",
+            lw=1.2,
+            label=f"Overall mean: {float(np.mean(r)):+.2f}"
+        )
+    
+        # plt.title("Episode Reward")#########################################
+        plt.xlabel("Episode")
+        plt.ylabel("Reward")
+        plt.legend(fontsize=8)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+    
+        plt.savefig(
+            os.path.join(self.out_dir, "training_episode_reward.png"),
+            dpi=300,
+            bbox_inches="tight"
+        )
+    
+        plt.show()
+        plt.close()
+    
+    
+        # =========================================================
+        # GRAPH 2 — Mean Intercept Time
+        # =========================================================
+        plt.figure(figsize=(10, 6))
+    
+        plt.plot(
+            episodes, f,
+            color="orange",
+            alpha=0.25,
+            lw=0.8
+        )
+    
+        plt.plot(
+            episodes, f_roll,
+            color="orange",
+            lw=2.0,
+            label=f"Rolling mean (W={W})"
+        )
+    
+        plt.axhline(
+            90.0,
+            color="red",
+            ls="--",
+            lw=1.2,
+            alpha=0.7,
+            label="Timeout (90s)"
+        )
+    
+        plt.axhline(
+            45.0,
+            color="green",
+            ls="--",
+            lw=1.2,
+            alpha=0.7,
+            label="Fast threshold (45s)"
+        )
+    
+        plt.axhline(
+            float(np.min(f)),
+            color="purple",
+            ls=":",
+            lw=1.2,
+            label=f"Best: {float(np.min(f)):.2f}s"
+        )
+    
+        # plt.title("Mean Intercept Time per Episode")###################################
+        plt.xlabel("Episode")
+        plt.ylabel("Mean intercept time (s)")
+        plt.ylim(0, 95)
+        plt.legend(fontsize=8)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+    
+        plt.savefig(
+            os.path.join(self.out_dir, "training_intercept_time.png"),
+            dpi=300,
+            bbox_inches="tight"
+        )
+    
+        plt.show()
+        plt.close()
+    
+    
+        # =========================================================
+        # GRAPH 3 — Success Rates
+        # =========================================================
+        caught_arr = np.array(bc, dtype=np.float32)
+        fast_arr   = np.array(fk, dtype=np.float32)
+    
+        caught_roll = rolling(caught_arr) * 100.0
+        fast_roll   = rolling(fast_arr) * 100.0
+    
+        plt.figure(figsize=(10, 6))
+    
+        plt.plot(
+            episodes, caught_roll,
+            color="green",
+            lw=2.0,
+            label="Both caught % (rolling)"
+        )
+    
+        plt.plot(
+            episodes, fast_roll,
+            color="purple",
+            lw=2.0,
+            label="Both fast % (rolling)"
+        )
+    
+        plt.axhline(
+            100.0,
+            color="green",
+            ls=":",
+            lw=1.0,
+            alpha=0.5
+        )
+    
+        plt.axhline(
+            50.0,
+            color="gray",
+            ls=":",
+            lw=1.0,
+            alpha=0.5
+        )
+    
+        # plt.title(f"Success Rates (Rolling W={W})")###################
+        plt.xlabel("Episode")
+        plt.ylabel("Rate (%)")
+        plt.ylim(-5, 105)
+        plt.legend(fontsize=8)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+    
+        plt.savefig(
+            os.path.join(self.out_dir, "training_success_rates.png"),
+            dpi=300,
+            bbox_inches="tight"
+        )
+    
+        plt.show()
+        plt.close()
+    
+    
+        # =========================================================
+        # GRAPH 4 — Reward vs Mean Intercept Time
+        # =========================================================
+        plt.figure(figsize=(10, 6))
+    
+        sc = plt.scatter(
+            f, r,
+            c=episodes,
+            cmap="viridis",
+            alpha=0.5,
+            s=15
+        )
+    
+        plt.colorbar(sc, label="Episode")
+    
+        plt.axvline(
+            90.0,
+            color="red",
+            ls="--",
+            lw=1.2,
+            alpha=0.7,
+            label="Timeout (90s)"
+        )
+    
+        plt.axvline(
+            45.0,
+            color="green",
+            ls="--",
+            lw=1.2,
+            alpha=0.7,
+            label="Fast (45s)"
+        )
+    
+        # plt.title("Reward vs Mean Intercept Time\n(colour = episode number)")###############
+        plt.xlabel("Mean intercept time (s)")
+        plt.ylabel("Episode reward")
+        plt.legend(fontsize=10)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+    
+        plt.savefig(
+            os.path.join(self.out_dir, "training_reward_vs_intercept.png"),
+            dpi=300,
+            bbox_inches="tight"
+        )
+    
+        plt.show()
+        plt.close()
+    
+        print(f"  Training graphs saved separately → {self.out_dir}")
+
+
+# ============================================================
+# 7. MAIN
+# ============================================================
+def main():
+    from stable_baselines3.common.logger import configure
+    from stable_baselines3 import PPO
+
+    ALGO      = "PPO"
+    POP_SIZE  = 30#############################################
+    MAX_GEN   = 40
+    NUM_STEPS = 200_000
+    EVAL_EP   = 15
+    OUT_DIR   = "/kaggle/working"
+    os.makedirs(OUT_DIR, exist_ok=True)
+
+    # pso_cfg = PSOConfig(pop_size=POP_SIZE)
+    # env_cfg = EnvConfig(max_generations=MAX_GEN)
+    # env     = DronePSOEnv(pso_cfg, env_cfg, seed=SEED)
+    # check_env(env, warn=True)
+
+    print("=" * 65)
+    print(f"  {ALGO}-PSO · 3v2 Pursuit-Evasion with Flares")
+    print(f"  PSO pop={POP_SIZE}  Gens/ep={MAX_GEN}  Steps={NUM_STEPS}")
+    print(f"  Scenarios={len(EVAL_SCENARIOS)}  "
+          f"Drones=3  Targets=2  Flares/target={FLARE_COUNT_MAX}")
+    print(f"  PARAM_DIM={PARAM_DIM}")
+    print("=" * 65)
+
+    # ── model ─────────────────────────────────────────────────
+    if ALGO == "SAC":
+        model = SAC(
+            "MlpPolicy", env,
+            learning_rate   = 2e-4,
+            batch_size      = 256,
+            buffer_size     = 200_000,
+            learning_starts = 200,
+            gamma           = 0.99,
+            tau             = 0.005,
+            ent_coef        = "auto",
+            gradient_steps  = 1,
+            policy_kwargs   = dict(net_arch=[128, 128]),
+            verbose         = 1,
+            seed            = SEED,
+            device          = "cpu"
+        )
+    elif ALGO == "TD3":
+        action_noise = NormalActionNoise(
+            mean  = np.zeros(4, dtype=np.float32),
+            sigma = 0.1 * np.ones(4, dtype=np.float32)
+        )
+        model = TD3(
+            "MlpPolicy", env,
+            learning_rate       = 1e-3,
+            batch_size          = 128,
+            buffer_size         = 20_000,
+            learning_starts     = 200,
+            gamma               = 0.99,
+            tau                 = 0.005,
+            action_noise        = action_noise,
+            policy_delay        = 2,
+            target_policy_noise = 0.1,
+            target_noise_clip   = 0.2,
+            policy_kwargs       = dict(net_arch=dict(pi=[256,128],
+                                                     vf=[256,128])),
+            verbose             = 1,
+            seed                = SEED,
+            device              = "cpu"
+        )
+    else:  # PPO
+        from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+        from stable_baselines3.common.monitor import Monitor
+        
+        pso_cfg = PSOConfig(pop_size=POP_SIZE)
+        env_cfg = EnvConfig(max_generations=MAX_GEN)
+        check_env(DronePSOEnv(pso_cfg, env_cfg, seed=SEED), warn=True)  # ← check raw
+        def make_env(seed):
+            def _init():
+                e = DronePSOEnv(pso_cfg, env_cfg, seed=seed)
+                return Monitor(e)
+            return _init
+        
+        env = DummyVecEnv([make_env(SEED)])
+        env = VecNormalize(
+            env,
+            norm_obs    = False,
+            norm_reward = True,
+            clip_reward = 10.0,
+            gamma       = 0.99,
+        )
+        
+        model = PPO(
+            "MlpPolicy",
+            env,
+            learning_rate = lambda progress: 3e-4 * (0.3 + 0.7 * progress),
+            n_steps       = 512,
+            batch_size    = 64,
+            n_epochs      = 10,
+            gamma         = 0.99,
+            gae_lambda    = 0.95,
+            clip_range    = lambda progress: 0.2 + 0.1 * progress,
+            ent_coef      = 0.05,
+            vf_coef       = 0.5,
+            max_grad_norm = 0.3,
+            normalize_advantage = True,
+            policy_kwargs = dict(
+                net_arch   = dict(pi=[128, 128], vf=[128, 128]),
+                ortho_init = True,
+                log_std_init = -1.0,
+            ),
+            verbose = 1,
+            seed    = SEED,
+            device  = SB3_DEVICE
+        )
+
+    new_logger = configure(
+        os.path.join(OUT_DIR, "tensorboard"),
+        ["stdout", "tensorboard"]
+    )
+    model.set_logger(new_logger)
+
+    # ── train ─────────────────────────────────────────────────
+    training_callback = TrainingCallback(out_dir=OUT_DIR, verbose=1)
+    # use in training
+    model.learn(
+        total_timesteps = NUM_STEPS,
+        callback = [training_callback, WeightNormCallback(check_every=1024)]
+    )
+    model_path = os.path.join(OUT_DIR, f"{ALGO.lower()}_pso_3v2_flares")
+    model.save(model_path)
+    print(f"Model saved → {model_path}")
+
+    # ── fresh raw env for evaluation ──────────────────────────
+    eval_env = DronePSOEnv(pso_cfg, env_cfg, seed=SEED + 1)
+    
+    # ══════════════════════════════════════════════════════════
+    # GREEDY EVALUATION
+    # ══════════════════════════════════════════════════════════
+    print("\n─── Greedy Evaluation ──────────────────────────────────────")
+    eval_fitness         = []
+    eval_caught          = []
+    eval_fast            = []
+    action_log           = []
+    best_overall_fitness = float(np.inf)
+    best_overall_params  = np.zeros(PARAM_DIM, dtype=np.float32)
+    
+    for i in range(EVAL_EP):
+        obs, _ = eval_env.reset()                          # ← eval_env
+        done = False; info = {}; ep_actions = []
+        while not done:
+            action, _ = model.predict(obs, deterministic=True)
+            obs, reward, terminated, truncated, info = eval_env.step(action)  # ← eval_env
+            done = terminated or truncated
+            ep_actions.append({
+                "w":       float(info.get("w",       0.0)),
+                "c1":      float(info.get("c1",      0.0)),
+                "c2":      float(info.get("c2",      0.0)),
+                "w_decay": float(info.get("w_decay", 0.0)),
+            })
+    
+        fit    = float(info.get("best",       90.0))
+        caught = bool(info.get("intercepted", False))
+        fast   = bool(info.get("fast",        False))
+    
+        eval_fitness.append(fit)
+        eval_caught.append(caught)
+        eval_fast.append(fast)
+        action_log.append(ep_actions)
+    
+        if fit < best_overall_fitness:
+            best_overall_fitness = fit
+            best_overall_params  = np.array(
+                info.get("best_params",
+                         np.zeros(PARAM_DIM, dtype=np.float32)),
+                dtype=np.float32
+            ).copy()
+    
+        print(f"  [eval] ep={i+1:2d}  mean_t={fit:.2f}s  "
+              f"both_caught={caught}  fast={fast}")
+
+    # ── eval summary ──────────────────────────────────────────
+    print("\n─── Eval Summary ───────────────────────────────────────────")
+    print(f"  Median mean intercept time : {float(np.median(eval_fitness)):.2f}s")
+    print(f"  Best   mean intercept time : {best_overall_fitness:.2f}s")
+    print(f"  Both caught rate           : {sum(eval_caught)}/{EVAL_EP}"
+          f"  ({100*sum(eval_caught)/EVAL_EP:.0f}%)")
+    print(f"  Both fast rate (<45s mean) : {sum(eval_fast)}/{EVAL_EP}"
+          f"  ({100*sum(eval_fast)/EVAL_EP:.0f}%)")
+    print(f"  Best params (rounded)      :")
+
+    # updated param names to match new PARAM_DIM=20 layout
+    pnames = [
+        "nav_gain", "eta_scale", "cutoff_wt", "close_gain",
+        "throttle_far", "throttle_near", "thr_trans_dist",
+        "accel_trig", "accel_bud", "burst_mag", "drone_inertia",
+        "support_rad", "supp_thr", "supp_wt",
+        "assign_hyst", "role_hyst", "min_sep",
+        "flare_det", "flare_ign", "flare_reacq",
+    ]
+    for name, val in zip(pnames, best_overall_params):
+        print(f"    {name:<16}: {val:.4f}")
+
+        # Save exact float32 vector so it can be reused later
+
+    np.save(
+
+        os.path.join(
+            OUT_DIR,
+            "best_overall_params_exact.npy"
+        ),
+        best_overall_params
+    )
+
+    # ── action distribution ───────────────────────────────────
+    flat     = [a for ep in action_log for a in ep]
+    ws       = [a["w"]       for a in flat]
+    c1s      = [a["c1"]      for a in flat]
+    c2s      = [a["c2"]      for a in flat]
+    w_decays = [a["w_decay"] for a in flat]
+
+    print(f"\n  Learned PSO hyperparameters:")
+    print(f"    w       : mean={float(np.mean(ws)):.3f}  "
+          f"range [{float(np.min(ws)):.2f}, {float(np.max(ws)):.2f}]")
+    print(f"    c1      : mean={float(np.mean(c1s)):.3f}  "
+          f"range [{float(np.min(c1s)):.2f}, {float(np.max(c1s)):.2f}]")
+    print(f"    c2      : mean={float(np.mean(c2s)):.3f}  "
+          f"range [{float(np.min(c2s)):.2f}, {float(np.max(c2s)):.2f}]")
+    print(f"    w_decay : mean={float(np.mean(w_decays)):.3f}  "
+          f"range [{float(np.min(w_decays)):.2f}, {float(np.max(w_decays)):.2f}]")
+
+    # ── separate action distribution plots ──────────────────────
+    params_to_plot = [
+        (ws,       "w (inertia)",     "action_distribution_w.png"),
+        (c1s,      "c1 (cognitive)",  "action_distribution_c1.png"),
+        (c2s,      "c2 (social)",     "action_distribution_c2.png"),
+        (w_decays, "w_decay",         "action_distribution_w_decay.png"),
+    ]
+    
+    for vals, name, filename in params_to_plot:
+        v = np.array(vals, dtype=np.float32)
+    
+        plt.figure(figsize=(9, 5))
+    
+        plt.hist(
+            v,
+            bins=20,
+            alpha=0.7,
+            edgecolor="white"
+        )
+    
+        plt.axvline(
+            float(np.mean(v)),
+            color="red",
+            ls="--",
+            label=f"mean={float(np.mean(v)):.2f}"
+        )
+    
+        # plt.title(f"{ALGO}-PSO 3v2 — {name}")####################################
+        plt.xlabel("Value")
+        plt.ylabel("Frequency")
+        plt.legend(fontsize=10)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+    
+        plt.savefig(
+            os.path.join(OUT_DIR, filename),
+            dpi=300,
+            bbox_inches="tight"
+        )
+    
+        plt.show()
+        plt.close()
+
+    # ══════════════════════════════════════════════════════════
+    # STATIC TRAJECTORY PLOT (best params)
+    # ══════════════════════════════════════════════════════════
+    # fallback params aligned to new PARAM_DIM=20 layout
+    fallback = np.array([
+        3.0,  0.6,  0.3,  0.5,        # guidance
+        0.8,  0.95, 100.0,             # throttle
+        40.0, 8.0,  15.0, 0.75,       # burst + inertia
+        80.0, 60.0, 0.4,              # support
+        30.0, 15.0, 40.0,             # hysteresis + sep
+        0.5,  2.0,  0.3,              # flare
+    ], dtype=np.float32)
+
+    p   = best_overall_params if best_overall_fitness < 90.0 else fallback
+    out = sim_full_visual(p)
+
+    print(f"\nBest trajectory →"
+          f"  T0={'caught' if out['intercepted'][0] else 'escaped'}"
+          f" @ {out['intercept_times'][0]}s"
+          f"  |  T1={'caught' if out['intercepted'][1] else 'escaped'}"
+          f" @ {out['intercept_times'][1]}s"
+          f"  |  flares_left={out['flare_remaining']}")
+
+    # ── static 2D + distance plot ─────────────────────────────
+    DRONE_COLORS  = ["#2196F3", "#4CAF50", "#FF9800"]
+    TARGET_COLORS = ["#E91E63", "#9C27B0"]
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+    ax = axes[0]
+    for i in range(3):
+        d = out["drones"][i]
+        ax.plot(d[:, 0], d[:, 1], lw=2,
+                color=DRONE_COLORS[i], label=f"Drone {i}")
+        ax.scatter(*d[0],  marker="o", s=90,
+                   color=DRONE_COLORS[i], zorder=5)
+        ax.scatter(*d[-1], marker="s", s=90,
+                   color=DRONE_COLORS[i], zorder=5)
+    for j in range(2):
+        t = out["targets"][j]
+        ax.plot(t[:, 0], t[:, 1], lw=2, ls="--",
+                color=TARGET_COLORS[j], label=f"Target {j}")
+        ax.scatter(*t[0],  marker="x", s=110,
+                   color=TARGET_COLORS[j], zorder=5, linewidths=2)
+        if out["intercepted"][j]:
+            ax.scatter(*t[-1], marker="X", s=160,
+                       color=TARGET_COLORS[j], zorder=6,
+                       edgecolors="white", linewidths=1.5,
+                       label=f"T{j} caught @{out['intercept_times'][j]:.1f}s")
+
+    for step, fh in enumerate(out["flare_hist"]):
+        for j in range(2):
+            fx, fy, fa = fh[j]
+            if fa:
+                ax.plot(fx, fy, "*", color="yellow",
+                        ms=10, markeredgecolor="red",
+                        markeredgewidth=0.7, zorder=8)
+
+    t0 = out["intercept_times"][0]
+    t1 = out["intercept_times"][1]
+    title = (f"{ALGO}-PSO 3v2  |  "
+             f"T0={'✓ '+f'{t0:.1f}s' if t0 else '✗'}"
+             f"  T1={'✓ '+f'{t1:.1f}s' if t1 else '✗'}")
+    # ax.set_title(title, fontsize=10)##########################################
+    ax.set_aspect("equal"); ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=7, ncol=2)
+
+    ax2 = axes[1]
+    for i in range(3):
+        dh  = out["dist_hist"][i]
+        tax = np.arange(len(dh), dtype=np.float32) * 0.2
+        ax2.plot(tax, dh, lw=1.8, color=DRONE_COLORS[i],
+                 label=f"Drone {i} → T{out['assign_hist'][0][i] if out['assign_hist'] else '?'}")
+    ax2.axhline(1.0, ls="--", color="red", alpha=0.8,
+                label="Intercept radius (1m)")
+    ax2.fill_between(
+        np.arange(max(len(d) for d in out["dist_hist"])) * 0.2,
+        0, 1.0, alpha=0.08, color="red"
+    )
+    for j in range(2):
+        if out["intercept_times"][j] is not None:
+            ax2.axvline(out["intercept_times"][j],
+                        color=TARGET_COLORS[j], ls="-.", lw=1.5,
+                        alpha=0.8,
+                        label=f"T{j} caught @{out['intercept_times'][j]:.1f}s")
+    # ax2.set_title("Drone–Target Distances over Time")#########################################
+    ax2.set_xlabel("Time (s)"); ax2.set_ylabel("Distance (m)")
+    ax2.grid(True, alpha=0.3); ax2.legend(fontsize=7)
+    plt.tight_layout()
+    plt.savefig(os.path.join(OUT_DIR, "best_trajectory.png"),
+                dpi=300, bbox_inches="tight")
+    plt.show()
+
+    # ── role-switching summary plot ───────────────────────────
+    if out["role_hist"]:
+        role_arrays = np.array(
+            [[bool(s[i]) for s in out["role_hist"]] for i in range(3)],
+            dtype=np.float32
+        )
+        fig, ax = plt.subplots(figsize=(14, 2.5))
+        tax_r = np.arange(role_arrays.shape[1]) * 0.2
+        for i in range(3):
+            ax.fill_between(tax_r, i-0.4, i+0.4,
+                            where=role_arrays[i] > 0.5,
+                            color=DRONE_COLORS[i], alpha=0.7,
+                            label=f"Drone {i} support")
+        ax.set_yticks([0, 1, 2])
+        ax.set_yticklabels(["D0", "D1", "D2"])
+        ax.set_xlabel("Time (s)")
+        # ax.set_title("Support Role Timeline — which drone switched to support")###############
+        ax.legend(fontsize=8, loc="upper right", ncol=3)
+        ax.grid(True, alpha=0.2, axis="x")
+        plt.tight_layout()
+        plt.savefig(os.path.join(OUT_DIR, "role_timeline.png"),
+                    dpi=300, bbox_inches="tight")
+        plt.show()
+
+        switch_counts = np.zeros(3, dtype=np.int32)
+        for step in range(1, len(out["role_hist"])):
+            prev = out["role_hist"][step-1]
+            curr = out["role_hist"][step]
+            for i in range(3):
+                if curr[i] and not prev[i]:
+                    switch_counts[i] += 1
+        print("\n  Role-switching stats:")
+        for i in range(3):
+            support_pct = 100.0 * float(np.sum(role_arrays[i])) / max(1, role_arrays.shape[1])
+            print(f"    Drone {i}: support {support_pct:.1f}% of time, "
+                  f"switched to support {switch_counts[i]} times")
+
+    # ── animation ─────────────────────────────────────────────
+    animate_trajectory(
+        out,
+        title=f"{ALGO}-PSO 3v2 | "
+              f"T0={'✓' if out['intercepted'][0] else '✗'}"
+              f" T1={'✓' if out['intercepted'][1] else '✗'}",
+        save_path=os.path.join(OUT_DIR, "animation.gif"),
+        dt=0.2,
+    )
+
+
+
+    print(f"\nDone. All outputs saved to {OUT_DIR}")
+
+
+if __name__ == "__main__":
+    main()
